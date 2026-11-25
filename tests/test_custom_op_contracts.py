@@ -10,7 +10,7 @@ import torch
 
 import mlops
 from mlops import groupwise_experts, inkling_activation, routing
-from mlops.attention_residual import attention_residual
+from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.l2_norm import l2_clip_scale
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import routing as lora_routing
@@ -89,6 +89,7 @@ FORWARD_OPERATORS = {
     "relative_gqa_query_blocks": relative_gqa_query_blocks,
     "l2_clip_scale": l2_clip_scale,
     "attention_residual": attention_residual,
+    "attention_residual_streams": attention_residual_streams,
     "rms_normalize_fp32": rms_norm.rms_normalize_fp32,
     "rms_gain_cast": rms_norm._gain_cast,
     "stable_normalized_sigmoid_topk": routing._stable_normalized,
@@ -153,6 +154,7 @@ FORWARD_OPERATORS = {
 BACKWARD_OPERATORS = {
     "packed_residual_conv_dx",
     "attention_residual_backward",
+    "attention_residual_streams_backward",
     "relative_gqa_fused_backward",
     "projected_relative_gqa_backward",
     "routed_softcapped_swiglu_backward",
@@ -794,6 +796,11 @@ OPCHECK_CASES = (
             5,
             3,
         ),
+    ),
+    (
+        "attention_residual_streams",
+        attention_residual_streams,
+        lambda: ([_parameter(2, 32), _parameter(2, 32)], _parameter(4, 32, dtype=torch.float32), 1e-5),
     ),
     (
         "attention_residual",

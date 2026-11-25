@@ -205,6 +205,32 @@ def test_inkling_registered_costs(tokens):
             assert tuple(map(port, outputs)) == tuple(map(port, expected_outputs)), name
 
 
+@pytest.mark.parametrize("needs,query_grad", [([True, True, True], True), ([False, True, True], False), ([False]*3, True), ([False]*3, False)])
+def test_separate_residual_costs_price_live_streams(needs, query_grad):
+    with FakeTensorMode():
+        tokens, width, nq = 8192, 2304, 4
+        states = [tensor(tokens,width) for _ in needs]
+        q = tensor(nq,width,dtype=torch.float32)
+        ops = torch.ops.mlops
+        with FlopCounterMode(display=False) as forward:
+            y = ops.attention_residual_streams(states,q,1e-6)
+        rows = tokens * len(states)
+        work = rows * (3 * (width+1) + nq * (4 * width+5))
+        assert forward.get_total_flops() == work
+        assert y.shape == (tokens,nq,width) and y.dtype == torch.bfloat16
+        with FlopCounterMode(display=False) as backward:
+            dx,dq = ops.attention_residual_streams_backward(y,states,q,1e-6,needs,query_grad)
+        expected = (work+5*rows*nq if any(needs) or query_grad else 0)
+        expected += tokens*sum(needs)*(width*(4*nq+6)+1)
+        if query_grad:
+            expected += 2*rows*width*nq + (tokens-1)*q.numel()
+        assert backward.get_total_flops() == expected
+        assert sum(x.nbytes for x in dx) == sum(needs)*states[0].nbytes
+        assert (dq is not None) == query_grad
+        if query_grad:
+            assert dq.shape == q.shape and dq.dtype == q.dtype
+
+
 @pytest.mark.parametrize("keep,rank", [(False, 0), (True, 0), (False, 3)])
 @pytest.mark.parametrize("nv", [False, True])
 def test_semantic_expert_bytes_and_vjp(keep, rank, nv):

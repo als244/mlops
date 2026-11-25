@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from mlops.attention_residual import attention_residual
+from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.l2_norm import l2_clip_scale
 from mlops.rms_norm import rms_normalize_fp32
 
@@ -88,3 +88,73 @@ def test_attention_residual_matches_normalized_mixture_and_vjp(
     references = torch.autograd.grad(expected, reference_inputs, upstream.float())
     for grad, ref, operand in zip(gradients, references, inputs, strict=True):
         check_stored(grad, ref, operand.dtype)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "blocks,nq,frozen_query", [(1, 1, False), (5, 3, True), (8, 4, False), (9, 1, True)]
+)
+def test_separate_streams_match_packed_values_and_requested_gradients(
+    device, blocks, nq, frozen_query
+):
+    rng = torch.Generator(device=device).manual_seed(71)
+    width = 2304 if device == "cuda" else 35
+    streams = [
+        torch.randn(2, 7, width, device=device, generator=rng)
+        .bfloat16()
+        .requires_grad_(i % 2 == 0)
+        for i in range(blocks)
+    ]
+    q = torch.randn(
+        nq, width, device=device, generator=rng, requires_grad=not frozen_query
+    )
+    actual = attention_residual_streams(streams, q)
+    expected = attention_residual(torch.stack(streams, -2), q)
+    torch.testing.assert_close(actual, expected)
+    g = torch.randn_like(actual)
+    targets = [t for t in (*streams, q) if t.requires_grad]
+    for got, ref in zip(
+        torch.autograd.grad(actual, targets, g),
+        torch.autograd.grad(expected, targets, g),
+        strict=True,
+    ):
+        torch.testing.assert_close(got, ref)
+
+
+def test_separate_streams_handle_views_shared_states_and_query_only_grad():
+    bank = torch.randn(3, 5, 64, dtype=torch.bfloat16)
+    x = bank[..., ::2]
+    q = torch.randn(32, requires_grad=True)
+    streams = [x, bank[..., 1::2], x]
+    actual = attention_residual_streams(streams, q, 1e-5)
+    expected = attention_residual(torch.stack(streams, -2), q, 1e-5)
+    seed = torch.randn_like(actual)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, q, seed), torch.autograd.grad(expected, q, seed)
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_separate_streams_read_strided_and_broadcast_cotangents():
+    x = torch.randn(1, 23, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q = torch.randn(3, 96, device="cuda")
+    y = attention_residual_streams([x, x], q, 1e-5)
+    for seed in (
+        torch.randn_like(y[..., :1]).expand_as(y),
+        torch.randn_like(y.transpose(-1, -2)).contiguous().transpose(-1, -2),
+    ):
+        result = torch.autograd.grad(y, x, seed, retain_graph=True)[0]
+        expected = torch.autograd.grad(y, x, seed.contiguous(), retain_graph=True)[0]
+        torch.testing.assert_close(result, expected)
