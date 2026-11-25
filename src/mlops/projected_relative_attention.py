@@ -6,9 +6,8 @@ import torch
 
 from .dispatch.costs import flop_formula
 from .relative_attention import (
+    _attention_flops,
     _fused_backward,
-    _fused_backward_flops,
-    _fused_flops,
     relative_gqa_fused,
 )
 
@@ -197,10 +196,7 @@ def _forward_cost(
     groups_per_chunk,
     out_val=None,
 ):
-    return (
-        _fused_flops(q, k, v, relative, sink, positions, window)
-        + 2 * relative.numel() * projection.shape[1]
-    )
+    return _attention_flops(q, k, window) + 2 * relative.numel() * projection.shape[1]
 
 
 @flop_formula(_backward)
@@ -219,6 +215,6 @@ def _backward_cost(
     out_val=None,
 ):
     return (
-        _fused_backward_flops(grad, q, k, v, relative, sink, positions, window)
+        _attention_flops(q, k, window, backward=True)
         + (2 + int(need_projection)) * 2 * relative.numel() * projection.shape[1]
     )

@@ -182,15 +182,25 @@ def _autograd(ctx, grad):
 relative_gqa_query_blocks.register_autograd(_autograd, setup_context=_context)
 
 
+def _attention_flops(q, k, window, *, backward=False):
+    # Packed resets are data dependent. A single causal sequence per batch
+    # row bounds the valid pairs, independent of tiling and kernel replay.
+    b, h, t, d = q.shape
+    visible = min(window, t) if window else t
+    pairs = visible * (visible + 1) // 2 + (t - visible) * visible
+    if backward:
+        # Regenerate QK and probabilities, then dP, dQ, dK, dV. The sink
+        # participates in both softmax passes. Reduce K/V gradients over GQA.
+        return b * h * (pairs * (10 * d + 11) + 8 * t) + (
+            2 * b * t * (h - k.shape[1]) * d
+        )
+    # QK and PV, score scale and bias, softmax including the learned sink.
+    return b * h * (pairs * (4 * d + 6) + 4 * t)
+
+
 @flop_formula(relative_gqa_query_blocks)
 def _flops(q, k, v, profile, sink, positions, window, chunk_size, out_val=None):
-    b, h, t, d = q.shape
-    pairs = sum(
-        (min(i + chunk_size, t) - i)
-        * (min(i + chunk_size, t) - (max(0, i + 1 - window) if window else 0))
-        for i in range(0, t, chunk_size)
-    )
-    return b * h * pairs * (4 * d + 8)
+    return _attention_flops(q, k, window)
 
 
 @flop_formula(_backward)
@@ -207,7 +217,7 @@ def _backward_flops(
     token_major_profile=False,
     out_val=None,
 ):
-    return 3 * _flops(q, k, v, profile, sink, positions, window, chunk_size)
+    return _attention_flops(q, k, window, backward=True)
 
 
 def _fused_supported(q):
@@ -326,11 +336,7 @@ relative_gqa_fused.register_autograd(_fused_autograd, setup_context=_fused_conte
 
 @flop_formula(relative_gqa_fused)
 def _fused_flops(q, k, v, profile, sink, positions, window, out_val=None):
-    # Two score passes preserve the rounding of normalized probabilities before PV.
-    b, h, t, d = q.shape
-    visible = min(window, t) if window else t
-    pairs = visible * (visible + 1) // 2 + (t - visible) * visible
-    return b * h * pairs * (6 * d + 16)
+    return _attention_flops(q, k, window)
 
 
 @flop_formula(_fused_backward)
@@ -346,4 +352,4 @@ def _fused_backward_flops(
     token_major_profile=False,
     out_val=None,
 ):
-    return 3 * _fused_flops(q, k, v, profile, sink, positions, window)
+    return _attention_flops(q, k, window, backward=True)

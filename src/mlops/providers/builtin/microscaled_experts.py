@@ -4,6 +4,7 @@ import torch
 
 from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
+from ...dispatch.logical_costs import expert_projection_flops
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
 from ...groupwise_experts import (
     _input_gradient,
@@ -134,7 +135,7 @@ def _routed_flops(
     block_scaled_mx,
     out_val=None,
 ):
-    return 2 * order.numel() * x.shape[1] * payload.shape[1]
+    return expert_projection_flops(order.numel(), x.shape[1], payload.shape[1])
 
 
 @torch.library.custom_op("mlops::routed_microscaled_lora_up", mutates_args=())
@@ -254,7 +255,9 @@ def _lora_up_flops(
     need_a,
     out_val=None,
 ):
-    return 2 * order.numel() * x.shape[1] * (payload.shape[1] + a.shape[1])
+    return expert_projection_flops(
+        order.numel(), x.shape[1], payload.shape[1] + a.shape[1]
+    )
 
 
 @torch.library.custom_op("mlops::block_scaled_mxfp8_expert_linear", mutates_args=())

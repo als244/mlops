@@ -71,7 +71,10 @@ _stable_normalized.register_autograd(_stable_backward, setup_context=_stable_con
 def _stable_flops(
     logits, correction_bias, k, groups, selected_groups, scale, *, out_val=None
 ):
-    return 5 * logits.numel() + 8 * logits.shape[0] * k
+    # Grouped selection adds the top two scores of each group before ranking.
+    return 5 * logits.numel() + logits.shape[0] * (
+        8 * k + (groups if groups > 1 else 0)
+    )
 
 
 def sigmoid_topk(

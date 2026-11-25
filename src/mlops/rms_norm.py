@@ -47,7 +47,7 @@ rms_normalize_fp32.register_autograd(
 
 @flop_formula(rms_normalize_fp32)
 def _normalize_flops(x, eps=1e-6, *, out_val=None):
-    return 3 * x.numel()
+    return 3 * (x.numel() + x.shape[:-1].numel())
 
 
 @torch.library.custom_op("mlops::rms_gain_cast", mutates_args=())
@@ -89,7 +89,7 @@ _gain_cast.register_autograd(_gain_backward, setup_context=_gain_context)
 
 @flop_formula(_gain_cast)
 def _gain_flops(x, weight, eps, dtype, *, out_val=None):
-    return 4 * x.numel()
+    return 4 * x.numel() + 3 * x.shape[:-1].numel()
 
 
 def rms_gain_cast(x, weight, eps, dtype):

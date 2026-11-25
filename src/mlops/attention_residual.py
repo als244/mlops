@@ -102,12 +102,27 @@ attention_residual.register_autograd(_backward, setup_context=_context)
 
 @flop_formula(attention_residual)
 def _flops(states, queries, eps=1e-6, *, out_val=None):
-    width = states.shape[-1]
-    elements = states.numel()
-    query_count = queries.numel() // width
-    return 3 * elements + 4 * elements * query_count
+    rows = states.shape[:-1].numel()
+    queries_per_token = queries.numel() // states.shape[-1]
+    # RMS normalization, two matrix products, scaled scores and softmax.
+    return 3 * (states.numel() + rows) + queries_per_token * (
+        4 * states.numel() + 5 * rows
+    )
 
 
 @flop_formula(_vjp)
 def _vjp_flops(grad, states, queries, eps, need_states, need_queries, out_val=None):
-    return 2 * _flops(states, queries, eps)
+    if not (need_states or need_queries):
+        return 0
+    rows = states.shape[:-1].numel()
+    queries_per_token = queries.numel() // states.shape[-1]
+    product = 2 * states.numel() * queries_per_token
+    # Rebuild normalized states and probabilities. The product for dP costs
+    # as much as the forward mix. Then differentiate softmax and the scale.
+    flops = _flops(states, queries) + 5 * rows * queries_per_token
+    if need_states:
+        flops += 2 * product + 6 * states.numel() + rows
+    if need_queries:
+        tokens = states.shape[:-2].numel()
+        flops += product + max(tokens - 1, 0) * queries.numel()
+    return flops

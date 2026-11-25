@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import torch
 
+from .context import weight_gradient_dtype
 from .costs import CostHints, register_operation_estimator
 
 #: The chunk length the delta-rule kernels tile a sequence into.
@@ -493,6 +494,75 @@ def moe(
     )
 
 
+def expert_projection_flops(assignments, in_features, out_features):
+    """Every assigned row multiplies one expert matrix, counting two per MAC."""
+    return 2 * assignments * in_features * out_features
+
+
+def microscaled_expert_linear(
+    x,
+    payload,
+    scales,
+    offsets,
+    amax=None,
+    denominator=None,
+    order=None,
+    slots=None,
+    keep_rows=False,
+    adapter=None,
+    *,
+    entrypoint="forward",
+    **_kwargs,
+) -> CostHints:
+    """Packed frozen bank and optional adapter A, before expert combination."""
+    routed = order is not None
+    rows = order.numel() if routed else x.shape[0]
+    width, outputs = x.shape[1], payload.shape[1]
+    rank = 0 if adapter is None else adapter.shape[1]
+    base = expert_projection_flops(rows, width, outputs)
+    low = expert_projection_flops(rows, width, rank)
+    row_bytes = rows * x.element_size()
+    bank = _bytes(payload, scales, amax, denominator)
+    notes = (
+        (
+            "Counts the packed bank at its stored dtype and all expert assignments. "
+            "Quantization, sorting, and provider scratch are implementation costs."
+        ),
+    )
+    if _entrypoint(entrypoint):
+        extra = rank if adapter is not None else (width if routed and keep_rows else 0)
+        return CostHints(
+            logical_flops=base + low,
+            logical_bytes_accessed=bank
+            + _bytes(x, offsets, order, slots, adapter)
+            + row_bytes * (outputs + extra),
+            notes=notes,
+        )
+    # Price the VJP for differentiable inputs, with cotangents for each output.
+    need_x = x.requires_grad
+    need_a = adapter is not None and adapter.requires_grad
+    if not (need_x or need_a):
+        return CostHints(logical_flops=0, logical_bytes_accessed=0, notes=notes)
+    flops = 0
+    moved = _bytes(offsets)
+    if need_x:
+        flops = base + low
+        moved += bank + _bytes(adapter, slots, x) + row_bytes * outputs
+        if routed:
+            flops += (rows - x.shape[0]) * width  # sum the top-k row gradients
+        if rank or keep_rows:
+            flops += rows * width  # combine base and auxiliary cotangents
+        if keep_rows:
+            moved += row_bytes * width
+    if rank:
+        moved += row_bytes * rank  # low-rank output cotangent, read once
+    if need_a:
+        flops += low
+        dtype = weight_gradient_dtype() or adapter.dtype
+        moved += _bytes(x, order) + adapter.numel() * dtype.itemsize
+    return CostHints(logical_flops=flops, logical_bytes_accessed=moved, notes=notes)
+
+
 def cross_entropy(
     logits,
     targets,
@@ -537,6 +607,7 @@ def head_loss(
     *,
     chunk_size=None,
     valid_rows=None,
+    weight_grad_dtype=None,
     need_hidden_grad=True,
     need_head_grad=True,
     entrypoint="forward",
@@ -550,8 +621,9 @@ def head_loss(
     rows = _rows(hidden)
     width = hidden.shape[-1]
     vocabulary = head_weight.shape[0]
-    gradients = int(need_hidden_grad) * _bytes(hidden) + int(need_head_grad) * _bytes(
-        head_weight
+    grad_dtype = weight_grad_dtype or weight_gradient_dtype() or head_weight.dtype
+    gradients = int(need_hidden_grad) * _bytes(hidden) + (
+        int(need_head_grad) * head_weight.numel() * grad_dtype.itemsize
     )
     if _entrypoint(entrypoint):
         return CostHints(
@@ -570,12 +642,12 @@ def head_loss(
             ),
         )
     return CostHints(
-        logical_flops=2
-        * (
+        logical_flops=(
             int(need_hidden_grad) * rows * width
             + int(need_head_grad) * vocabulary * width
         ),
-        logical_bytes_accessed=2 * gradients + 4,
+        logical_bytes_accessed=2 * gradients
+        + (4 if need_hidden_grad or need_head_grad else 0),
         notes=("backward scales the two seed-one gradients by the loss cotangent",),
     )
 
@@ -649,42 +721,70 @@ def head_objective(
     *,
     lora_a=None,
     lora_b=None,
-    need_hidden_grad=True,
-    need_head_grad=True,
-    need_lora_a_grad=True,
-    need_lora_b_grad=True,
+    inputs=(),
+    controls=(),
+    logit_softcap=None,
+    need_hidden_grad=None,
+    need_head_grad=None,
+    need_lora_a_grad=None,
+    need_lora_b_grad=None,
     weight_grad_dtype=None,
     entrypoint="forward",
     **_kwargs,
 ) -> CostHints:
-    """Projection, normalization and saved VJPs; row callback arithmetic is extra."""
-    if lora_a is None:
-        base = head_loss(
-            hidden,
-            head_weight,
-            targets,
-            need_hidden_grad=need_hidden_grad,
-            need_head_grad=need_head_grad,
-            entrypoint=entrypoint,
+    """Chunked projection, log-probabilities and requested seed-one VJPs."""
+    tensors = (hidden, head_weight, lora_a, lora_b)
+    flags = (need_hidden_grad, need_head_grad, need_lora_a_grad, need_lora_b_grad)
+    grad_enabled = entrypoint == "backward" or torch.is_grad_enabled()
+    needs = tuple(
+        t is not None and (grad_enabled and t.requires_grad if flag is None else flag)
+        for t, flag in zip(tensors, flags, strict=True)
+    )
+    dx, dw, da, db = needs
+    seed_elements = seed_bytes = 0
+    for i, (t, needed) in enumerate(zip(tensors, needs, strict=True)):
+        if needed:
+            dtype = (
+                t.dtype
+                if i == 0
+                else (weight_grad_dtype or weight_gradient_dtype() or t.dtype)
+            )
+            seed_elements += t.numel()
+            seed_bytes += t.numel() * dtype.itemsize
+    if not _entrypoint(entrypoint):
+        return CostHints(
+            logical_flops=seed_elements,
+            logical_bytes_accessed=2 * seed_bytes + (4 if any(needs) else 0),
         )
-    else:
-        base = lora_head_loss(
-            hidden,
-            head_weight,
-            lora_a,
-            lora_b,
-            targets,
-            need_hidden_grad=need_hidden_grad,
-            need_head_grad=need_head_grad,
-            need_lora_a_grad=need_lora_a_grad,
-            need_lora_b_grad=need_lora_b_grad,
-            weight_grad_dtype=weight_grad_dtype,
-            entrypoint=entrypoint,
-        )
+    rows, width, vocab = targets.numel(), hidden.shape[-1], head_weight.shape[0]
+    logits = rows * vocab
+    base = 2 * logits * width
+    # Logsumexp plus the selected target, with optional softmax VJP. A cap
+    # costs div/tanh/mul forward and square/subtract/mul for its derivative.
+    per_logit = 4 + 3 * int(logit_softcap is not None)
+    flops = (
+        base * (1 + int(dx) + int(dw))
+        + per_logit * logits * (1 + int(any(needs)))
+        + 2 * rows
+    )
+    if lora_a is not None:
+        rank = lora_a.shape[0]
+        input_factor = 2 * rows * width * rank
+        output_factor = 2 * logits * rank
+        flops += input_factor * (1 + int(dx) + int(da))
+        flops += output_factor * (1 + int(dx or da) + int(db))
+        flops += 2 * logits + int(dx or da or db) * logits + int(dx) * rows * width
     return CostHints(
-        logical_flops=base.logical_flops,
-        logical_bytes_accessed=base.logical_bytes_accessed,
-        notes=(*base.notes, "excludes the installed row objective's scalar arithmetic"),
+        logical_flops=flops,
+        logical_bytes_accessed=_bytes(*tensors, targets, *inputs, *controls)
+        + seed_bytes
+        + 4 * (1 + rows),
+        notes=(
+            (
+                "Includes FP32 loss and per-row log-probabilities. Excludes the "
+                "installed row objective's scalar arithmetic and chunk-local workspace."
+            ),
+        ),
     )
 
 
@@ -801,6 +901,7 @@ for _name, _estimator in (
     ("causal_conv_silu_qkv", causal_conv_silu_qkv),
     ("linear_attention", linear_attention),
     ("moe", moe),
+    ("microscaled_expert_linear", microscaled_expert_linear),
     ("cross_entropy", cross_entropy),
     ("head_loss", head_loss),
     ("head_objective", head_objective),
@@ -832,6 +933,7 @@ __all__ = [
     "mhc_post_flops",
     "mhc_pre",
     "mhc_sinkhorn_flops",
+    "microscaled_expert_linear",
     "moe",
     "moe_finish",
     "moe_prepare",

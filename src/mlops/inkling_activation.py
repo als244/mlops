@@ -205,7 +205,8 @@ def routed_softcapped_swiglu(
 
 @routed_softcapped_swiglu.register_fake
 def _gate_fake(gu, gamma, gate_cap, up_cap):
-    return gu.new_empty((*gu.shape[:-1], gu.shape[-1] // 2))
+    pairs = (*gu.shape[:-1], gu.shape[-1] // 2)
+    return gu.new_empty(torch.broadcast_shapes(pairs, gamma.shape))
 
 
 def _gate_context(ctx, inputs, output):
@@ -242,7 +243,10 @@ def _gate_derivative_fake(grad, gu, gamma, gc, uc):
 
 @flop_formula(_gate_derivative)
 def _gate_derivative_cost(grad, gu, gamma, gc, uc, out_val=None):
-    return grad.numel() * 28
+    # Rebuild both softcaps, sigmoid and the gated value (11 ops), then
+    # differentiate the three products and two softcaps (15 ops). The routing
+    # weight gradient sums the resulting per-feature contributions by row.
+    return 26 * grad.numel() + grad.numel() - gamma.numel()
 
 
 def _gate_backward(ctx, grad):
@@ -270,7 +274,9 @@ routed_softcapped_swiglu.register_autograd(_gate_backward, setup_context=_gate_c
 
 @flop_formula(routed_softcapped_swiglu)
 def _gate_cost(gu, gamma, gate_cap, up_cap, out_val=None):
-    return 15 * gu.numel() // 2
+    # Each pair has two three-op softcaps, a four-op sigmoid and two products.
+    # Only the multiplication by the routing weight needs the broadcast shape.
+    return 12 * (gu.numel() // 2) + out_val.numel()
 
 
 @torch.library.custom_op("mlops::sigmoid_gated_value", mutates_args=())
@@ -290,7 +296,9 @@ def sigmoid_gated_value(value: torch.Tensor, gate: torch.Tensor) -> torch.Tensor
 
 @sigmoid_gated_value.register_fake
 def _gate_value_fake(value, gate):
-    return torch.empty_like(value)
+    if value.shape == gate.shape:
+        return torch.empty_like(value)
+    return value.new_empty(torch.broadcast_shapes(value.shape, gate.shape))
 
 
 def _value_context(ctx, inputs, output):
@@ -310,4 +318,4 @@ sigmoid_gated_value.register_autograd(_value_backward, setup_context=_value_cont
 
 @flop_formula(sigmoid_gated_value)
 def _value_cost(value, gate, out_val=None):
-    return 5 * value.numel()
+    return 4 * gate.numel() + out_val.numel()

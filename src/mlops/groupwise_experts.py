@@ -6,6 +6,7 @@ from importlib.util import find_spec
 import torch
 
 from .dispatch.costs import flop_formula
+from .dispatch.logical_costs import expert_projection_flops
 
 _TRITON_AVAILABLE = find_spec("triton") is not None
 
@@ -120,13 +121,8 @@ _product.register_autograd(_backward, setup_context=_setup)
 
 @flop_formula(_product)
 def _flops(x, payload, scales, offsets, factor, transpose, out_val=None):
-    return (
-        2
-        * x.shape[0]
-        * payload.shape[1]
-        * payload.shape[2]
-        * (2 if factor is not None else 1)
-    )
+    columns = payload.shape[2] * (2 if factor is not None else 1)
+    return expert_projection_flops(x.shape[0], columns, payload.shape[1])
 
 
 def _validate(x, payload, scales, offsets, factor):
@@ -233,7 +229,7 @@ _native.register_autograd(_native_backward, setup_context=_native_setup)
 
 @flop_formula(_native)
 def _native_flops(x, payload, scales, offsets, amax, denominator, out_val=None):
-    return 2 * x.shape[0] * x.shape[1] * payload.shape[1]
+    return expert_projection_flops(x.shape[0], x.shape[1], payload.shape[1])
 
 
 def _select_native(

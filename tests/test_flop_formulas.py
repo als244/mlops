@@ -23,6 +23,7 @@ from mlops.dispatch.costs import operation_estimators
 from mlops.providers import ensure_implementations_registered
 
 # Operators that are not implementations register on import like the rest.
+importlib.import_module("mlops.bootstrap")
 importlib.import_module("mlops.preparation.packed_sequence")
 ensure_implementations_registered()
 
@@ -51,6 +52,7 @@ OPAQUE_OPERATIONS = frozenset(
         "sparse_latent_attention",
         "pooled_topk",
         "moe",
+        "microscaled_expert_linear",
         "mhc_pre",
         "mhc_combine",
         "packed_swiglu",
@@ -91,7 +93,11 @@ def _i64(*shape):
 
 
 def test_every_registered_operator_has_a_flop_formula():
-    names = sorted(ops._dir)
+    names = sorted(
+        name.removeprefix("mlops::")
+        for name in torch._C._dispatch_get_all_op_names()
+        if name.startswith("mlops::")
+    )
     assert names
     missing = [name for name in names if not has_flop_formula(getattr(ops, name))]
     assert not missing, missing

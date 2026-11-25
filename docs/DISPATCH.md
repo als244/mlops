@@ -277,6 +277,24 @@ such as `attention_costs.py`. Custom-op `flop_formula` registrations delegate to
 these estimators so PyTorch's `FlopCounterMode` uses the same arithmetic on real
 or fake tensors. Estimation never runs kernels or retains tensors.
 
+ShadowSpill's default save policy calls the registered PyTorch FLOP formula
+on each traced operator. For its byte denominator it sums distinct input
+tensors and all tensor outputs at their traced shapes and dtypes. Each
+optional gradient and each output of a tuple therefore needs an accurate
+fake implementation. An absent gradient or a zero-length output costs zero
+bytes. ShadowSpill profiles temporary device workspace separately during
+task preparation.
+
+For a checkpoint-scaled expert GEMM, count two FLOPs per assignment, input
+column and output column. A routed adapter A adds its rank to the output
+width for this count. Charge the stored payload and scale dtypes at the
+operator boundary. The high-precision decoded bank and activation buffers,
+when a provider materializes them, belong to its implementation traffic and
+workspace. For packed relative attention, the causal window on a single
+unbroken sequence bounds the number of visible pairs within each batch row.
+Query tiling and head tiling preserve that count. The projected variant also
+charges the bias projection and its requested derivatives.
+
 ## Gradcheck
 
 Use the registry-aware development helper rather than allowing fallback:

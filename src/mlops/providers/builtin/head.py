@@ -218,6 +218,7 @@ def _forward_flops(
         head_weight,
         targets,
         entrypoint="forward",
+        weight_grad_dtype=weight_grad_dtype,
         need_hidden_grad=need_hidden_grad,
         need_head_grad=need_head_grad,
     ).logical_flops
