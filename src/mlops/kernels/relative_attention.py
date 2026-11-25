@@ -269,6 +269,18 @@ def attention(
     backward = grad is not None
     source = grad if backward else q
     qblock, kblock = 32, 64
+    # At the long-context Inkling geometry, the SM120 backward spills registers
+    # at four warps. Keep the normalization pass on its original reduction tree.
+    tuned = (
+        (heads, groups, width, extent) == (24, 8, 128, 1024)
+        and tokens >= 8192
+        and window in (0, 1024)
+        and q.dtype == torch.bfloat16
+        and (not backward or token_major_profile)
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    )
+    row_kblock = 32 if tuned and not backward else kblock
+    gradient_warps = 8 if tuned and backward else 4
     geometry = (heads, groups, tokens, width, extent, window)
     strides = tuple(x.stride() for x in (q, k, v, profile, sink, positions, source))
     grid = (triton.cdiv(tokens, qblock), heads, batch)
@@ -298,8 +310,8 @@ def attention(
         backward,
         token_major_profile,
         qblock,
-        kblock,
-        num_warps=4,
+        row_kblock,
+        num_warps=gradient_warps,
     )
     if not backward:
         return result
@@ -324,7 +336,7 @@ def attention(
         *geometry,
         qblock,
         kblock,
-        num_warps=4,
+        num_warps=gradient_warps,
     )
     # Each query head owns a disjoint reduction. Sum the rounded head gradients
     # in the same group order as repeat_interleave's VJP.
