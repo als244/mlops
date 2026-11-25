@@ -621,10 +621,10 @@ def _mx_expert_args(mode):
     ends = torch.tensor([0, 3, 8], dtype=torch.int32, device="cuda")
     if mode == "portable":
         return x, payload, scales, ends, None, False
+    if not groupwise_experts.checkpoint_cuda_available(x.device, payload.dtype):
+        pytest.skip("checkpoint MXFP8 requires hardware E4M3 conversion")
     if mode == "dgrad":
         return x.detach(), payload, scales, ends, None, torch.tensor(17, device="cuda")
-    if torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("native MXFP8 product requires hardware E4M3 conversion")
     if mode == "block_scaled" and torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("native MXFP8 MMA is registered for SM120")
     if mode in ("routed", "lora"):
