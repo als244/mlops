@@ -107,3 +107,93 @@ def test_fused_learned_sink_bias_and_packed_tail(window):
         inputs[0], inputs[1], changed, *inputs[3:], positions, window
     )
     assert torch.equal(actual[:, :, 113:], other[:, :, 113:])
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_profile_gradient_feeds_token_major_projection_without_copy(device):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    batch, heads, tokens, extent = 2, 4, 17, 9
+
+    def operand(h, width):
+        return torch.randn(batch, h, tokens, width, dtype=dtype, device=device)
+
+    q, k, v = operand(heads, 16), operand(2, 16), operand(2, 16)
+    profile, sink = operand(heads, extent), operand(heads, 1)
+    positions = (torch.arange(tokens, device=device) % 11).repeat(batch, 1)
+    args = (q, q, k, v, profile, sink, positions)
+    for op, limits in (
+        (torch.ops.mlops.relative_gqa_query_blocks_backward, (7, 5)),
+        (torch.ops.mlops.relative_gqa_fused_backward, (7,)),
+    ):
+        previous = op(*args, *limits)[3]
+        assert previous.is_contiguous()
+        dp = op(*args, *limits, True)[3]
+        torch.testing.assert_close(dp, previous)
+        with FakeTensorMode() as mode:
+            fake_dp = op(*(mode.from_tensor(x) for x in args), *limits, True)[3]
+        assert fake_dp.stride() == dp.stride()
+        rows = dp.transpose(1, 2).view(batch * tokens * heads, extent)
+        assert rows.is_contiguous()
+        assert rows.data_ptr() == dp.data_ptr()
+
+
+@pytest.mark.parametrize("window", [0, 9])
+@pytest.mark.parametrize("train_projection", [True, False])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_projected_head_chunks_match_full_profile(window, train_projection, device):
+    from mlops.projected_relative_attention import projected_relative_gqa
+
+    torch.manual_seed(4)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+
+    def operand(shape):
+        return (torch.randn(shape, device=device, dtype=dtype) * 0.25).requires_grad_()
+
+    batch, tokens = 2, 41
+    q = operand((batch, 6, tokens, 16))
+    k, v = (operand((batch, 3, tokens, 16)) for _ in range(2))
+    features = operand((batch, tokens, 6, 4)).transpose(1, 2)
+    projection = operand((4, 17)).requires_grad_(train_projection)
+    sink = operand((batch, 6, tokens, 1))
+    positions = torch.stack([torch.arange(tokens) % 13, torch.arange(tokens) % 22]).to(
+        device
+    )
+    full = relative_gqa_fused(q, k, v, features @ projection, sink, positions, window)
+    bounded = projected_relative_gqa(
+        q, k, v, features, projection, sink, positions, window, 2
+    )
+    cotangent = torch.randn_like(full)
+    operands = [x for x in (q, k, v, features, projection, sink) if x.requires_grad]
+    reference = torch.autograd.grad(full, operands, cotangent)
+    actual = torch.autograd.grad(bounded, operands, cotangent)
+    for x, y in zip((full, *reference), (bounded, *actual), strict=True):
+        torch.testing.assert_close(
+            x,
+            y,
+            rtol=0.012 if dtype == torch.bfloat16 else 1e-4,
+            atol=0.002 if dtype == torch.bfloat16 else 1e-5,
+        )

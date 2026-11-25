@@ -137,6 +137,59 @@ def routed_activation(gu, gamma, gc, uc):
 
 
 @triton.jit
+def _routed_softcapped_swiglu_bwd(
+    Grad,
+    GU,
+    Gamma,
+    DGU,
+    DGamma,
+    D: tl.constexpr,
+    GC: tl.constexpr,
+    UC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    i = tl.arange(0, BLOCK)
+    base = 2 * (row * D + i)
+    gate = tl.load(GU + base, i < D, other=0).to(tl.float32)
+    up = tl.load(GU + base + 1, i < D, other=0).to(tl.float32)
+    grad = tl.load(Grad + row * D + i, i < D, other=0).to(tl.float32)
+    scale = tl.load(Gamma + row).to(tl.float32)
+    g = libdevice.tanh(gate * (1.0 / GC))
+    u = libdevice.tanh(up * (1.0 / UC))
+    sig = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-gate))
+    ag, au = g * GC, u * UC
+    dp = grad * scale
+    dg = ((dp * au * sig) * GC) * (1.0 - g * g) / GC + (dp * au * ag) * (
+        1.0 - sig
+    ) * sig
+    du = ((dp * (ag * sig)) * UC) * (1.0 - u * u) / UC
+    tl.store(DGU + base, dg, i < D)
+    tl.store(DGU + base + 1, du, i < D)
+    tl.store(DGamma + row, tl.sum(grad * ((ag * sig) * au), 0))
+
+
+def routed_activation_backward(grad, gu, gamma, gc, uc):
+    width = grad.shape[-1]
+    dgu, dgamma = torch.empty_like(gu), torch.empty_like(gamma)
+    if grad.numel():
+        _routed_softcapped_swiglu_bwd[(grad.numel() // width,)](
+            grad,
+            gu,
+            gamma,
+            dgu,
+            dgamma,
+            width,
+            gc,
+            uc,
+            triton.next_power_of_2(width),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return dgu, dgamma
+
+
+@triton.jit
 def _sigmoid_gated_value(Value, Gate, Out, N, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(Value + i, i < N, other=0).to(tl.float32)

@@ -74,6 +74,14 @@ def _fp32_product(a, b):
     return torch.bmm(a.float(), b.float()).reshape(shape)
 
 
+def _empty_profile_gradient(profile, token_major):
+    if not token_major:
+        return profile.new_empty(profile.shape)
+    # The bias projection consumes one contiguous matrix of [token, head] rows.
+    batch, heads, tokens, extent = profile.shape
+    return profile.new_empty((batch, tokens, heads, extent)).transpose(1, 2)
+
+
 @torch.library.custom_op("mlops::relative_gqa_query_blocks_backward", mutates_args=())
 def _backward(
     grad: torch.Tensor,
@@ -85,12 +93,13 @@ def _backward(
     positions: torch.Tensor,
     window: int,
     chunk_size: int,
+    token_major_profile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     copies = q.shape[1] // k.shape[1]
     keys = k.repeat_interleave(copies, 1)
     values = v.repeat_interleave(copies, 1)
     dq = torch.empty_like(q, memory_format=torch.contiguous_format)
-    dp = torch.empty_like(profile, memory_format=torch.contiguous_format)
+    dp = _empty_profile_gradient(profile, token_major_profile)
     ds = torch.empty_like(sink, memory_format=torch.contiguous_format)
     dk = torch.zeros_like(keys, dtype=torch.float32)
     dv = torch.zeros_like(values, dtype=torch.float32)
@@ -135,8 +144,25 @@ def _backward(
 
 
 @_backward.register_fake
-def _fake_backward(grad, q, k, v, profile, sink, positions, window, chunk_size):
-    return tuple(x.new_empty(x.shape) for x in (q, k, v, profile, sink))
+def _fake_backward(
+    grad,
+    q,
+    k,
+    v,
+    profile,
+    sink,
+    positions,
+    window,
+    chunk_size,
+    token_major_profile=False,
+):
+    return (
+        q.new_empty(q.shape),
+        k.new_empty(k.shape),
+        v.new_empty(v.shape),
+        _empty_profile_gradient(profile, token_major_profile),
+        sink.new_empty(sink.shape),
+    )
 
 
 def _context(ctx, inputs, output):
@@ -146,7 +172,7 @@ def _context(ctx, inputs, output):
 
 def _autograd(ctx, grad):
     return (
-        *_backward(grad, *ctx.saved_tensors, ctx.window, ctx.chunk_size),
+        *_backward(grad, *ctx.saved_tensors, ctx.window, ctx.chunk_size, True),
         None,
         None,
         None,
@@ -169,7 +195,17 @@ def _flops(q, k, v, profile, sink, positions, window, chunk_size, out_val=None):
 
 @flop_formula(_backward)
 def _backward_flops(
-    grad, q, k, v, profile, sink, positions, window, chunk_size, out_val=None
+    grad,
+    q,
+    k,
+    v,
+    profile,
+    sink,
+    positions,
+    window,
+    chunk_size,
+    token_major_profile=False,
+    out_val=None,
 ):
     return 3 * _flops(q, k, v, profile, sink, positions, window, chunk_size)
 
@@ -251,20 +287,29 @@ def _fused_backward(
     sink: torch.Tensor,
     positions: torch.Tensor,
     window: int,
+    token_major_profile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _validate(q, k, v, profile, sink, positions, window)
     if grad.shape != q.shape or grad.dtype != q.dtype or grad.device != q.device:
         raise ValueError("relative attention cotangent must match the output")
     if not _fused_supported(q):
-        return _backward(grad, q, k, v, profile, sink, positions, window, 128)
+        return _backward(
+            grad, q, k, v, profile, sink, positions, window, 128, token_major_profile
+        )
     from .kernels.relative_attention import attention
 
-    return attention(q, k, v, profile, sink, positions, window, grad)
+    return attention(
+        q, k, v, profile, sink, positions, window, grad, token_major_profile
+    )
 
 
 @_fused_backward.register_fake
-def _fused_backward_fake(grad, q, k, v, profile, sink, positions, window):
-    return tuple(x.new_empty(x.shape) for x in (q, k, v, profile, sink))
+def _fused_backward_fake(
+    grad, q, k, v, profile, sink, positions, window, token_major_profile=False
+):
+    return _fake_backward(
+        grad, q, k, v, profile, sink, positions, window, 128, token_major_profile
+    )
 
 
 def _fused_context(ctx, inputs, output):
@@ -273,7 +318,7 @@ def _fused_context(ctx, inputs, output):
 
 
 def _fused_autograd(ctx, grad):
-    return (*_fused_backward(grad, *ctx.saved_tensors, ctx.window), None, None)
+    return (*_fused_backward(grad, *ctx.saved_tensors, ctx.window, True), None, None)
 
 
 relative_gqa_fused.register_autograd(_fused_autograd, setup_context=_fused_context)
@@ -290,6 +335,15 @@ def _fused_flops(q, k, v, profile, sink, positions, window, out_val=None):
 
 @flop_formula(_fused_backward)
 def _fused_backward_flops(
-    grad, q, k, v, profile, sink, positions, window, out_val=None
+    grad,
+    q,
+    k,
+    v,
+    profile,
+    sink,
+    positions,
+    window,
+    token_major_profile=False,
+    out_val=None,
 ):
     return 3 * _fused_flops(q, k, v, profile, sink, positions, window)

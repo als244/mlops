@@ -148,6 +148,7 @@ def _relative_rows(
     R: tl.constexpr,
     W: tl.constexpr,
     BACKWARD: tl.constexpr,
+    TOKEN_MAJOR_PROFILE: tl.constexpr,
     BQ: tl.constexpr,
     BK: tl.constexpr,
 ):
@@ -165,6 +166,9 @@ def _relative_rows(
     inv = tl.load(stat + 1, qi < T, other=0)
     if BACKWARD:
         delta = tl.load(stat + 2, qi < T, other=0)
+        profile_row = (
+            (batch.to(tl.int64) * T + qi) * H + head if TOKEN_MAJOR_PROFILE else row
+        )
         sink = tl.load(_base(S, batch, head, ss) + qi * ss[2], qi < T, other=0).to(
             tl.float32
         )
@@ -183,7 +187,7 @@ def _relative_rows(
             ds = (p * (dp - delta[:, None])).to(q.dtype)
             age = qi[:, None] - ki[None, :]
             tl.store(
-                DP + row[:, None] * R + age,
+                DP + profile_row[:, None] * R + age,
                 ds,
                 (qi[:, None] < T) & (ki[None, :] < T) & (age >= 0) & (age < R),
             )
@@ -257,7 +261,9 @@ def _relative_kv_grad(
     tl.store(DV + address, dv, ki[:, None] < T)
 
 
-def attention(q, k, v, profile, sink, positions, window, grad=None):
+def attention(
+    q, k, v, profile, sink, positions, window, grad=None, token_major_profile=False
+):
     batch, heads, tokens, width = q.shape
     groups, extent = k.shape[1], profile.shape[-1]
     backward = grad is not None
@@ -270,7 +276,13 @@ def attention(q, k, v, profile, sink, positions, window, grad=None):
         (batch, heads, tokens, 3 if backward else 2), dtype=torch.float32
     )
     result = q.new_empty(q.shape)
-    dp = profile.new_zeros(profile.shape) if backward else result
+    dp = result
+    if backward:
+        dp = (
+            profile.new_zeros((batch, tokens, heads, extent)).transpose(1, 2)
+            if token_major_profile
+            else profile.new_zeros(profile.shape)
+        )
     ds = sink.new_empty(sink.shape) if backward else result
     args = (q, k, v, profile, sink, positions, source, stats)
     _relative_row_stats[grid](
@@ -284,6 +296,7 @@ def attention(q, k, v, profile, sink, positions, window, grad=None):
         *strides,
         *geometry,
         backward,
+        token_major_profile,
         qblock,
         kblock,
         num_warps=4,

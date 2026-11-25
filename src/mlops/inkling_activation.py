@@ -213,9 +213,16 @@ def _gate_context(ctx, inputs, output):
     ctx.save_for_backward(gu, gamma)
 
 
-def _gate_backward(ctx, grad):
-    gu, gamma = ctx.saved_tensors
-    gc, uc = ctx.gc, ctx.uc
+@torch.library.custom_op("mlops::routed_softcapped_swiglu_backward", mutates_args=())
+def _gate_derivative(
+    grad: torch.Tensor, gu: torch.Tensor, gamma: torch.Tensor, gc: float, uc: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from .kernels.inkling_activation import routed_activation_backward
+
+    return routed_activation_backward(grad, gu, gamma, gc, uc)
+
+
+def _gate_reference_gradients(grad, gu, gamma, gc, uc):
     gate, up = gu.float().unflatten(-1, (-1, 2)).unbind(-1)
     g, u, s = (gate / gc).tanh(), (up / uc).tanh(), gate.sigmoid()
     ag, au = g * gc, u * uc
@@ -225,7 +232,37 @@ def _gate_backward(ctx, grad):
     ) / gc + torch.ops.aten.sigmoid_backward(dp * au * ag, s)
     du = torch.ops.aten.tanh_backward((dp * (ag * s)) * uc, u) / uc
     dw = (grad.float() * (ag * s * au)).sum_to_size(gamma.shape)
-    return torch.stack((dg, du), -1).flatten(-2).to(gu.dtype), dw, None, None
+    return torch.stack((dg, du), -1).flatten(-2).to(gu.dtype), dw.to(gamma.dtype)
+
+
+@_gate_derivative.register_fake
+def _gate_derivative_fake(grad, gu, gamma, gc, uc):
+    return gu.new_empty(gu.shape), gamma.new_empty(gamma.shape)
+
+
+@flop_formula(_gate_derivative)
+def _gate_derivative_cost(grad, gu, gamma, gc, uc, out_val=None):
+    return grad.numel() * 28
+
+
+def _gate_backward(ctx, grad):
+    gu, gamma = ctx.saved_tensors
+    gc, uc = ctx.gc, ctx.uc
+    fast = (
+        gu.is_cuda
+        and grad.is_contiguous()
+        and gu.is_contiguous()
+        and gamma.is_contiguous()
+        and gamma.shape == (*grad.shape[:-1], 1)
+        and gu.shape == (*grad.shape[:-1], 2 * grad.shape[-1])
+        and 0 < grad.shape[-1] <= 4096
+        and gc > 0
+        and uc > 0
+        and gu.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and gamma.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    )
+    derivative = _gate_derivative if fast else _gate_reference_gradients
+    return *derivative(grad, gu, gamma, gc, uc), None, None
 
 
 routed_softcapped_swiglu.register_autograd(_gate_backward, setup_context=_gate_context)

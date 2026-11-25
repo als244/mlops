@@ -15,6 +15,7 @@ from mlops.l2_norm import l2_clip_scale
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import routing as lora_routing
 from mlops.preparation.packed_sequence import _prepare_op
+from mlops.projected_relative_attention import projected_relative_gqa
 from mlops.providers.builtin import microscaled_experts
 from mlops.providers.builtin.adamw import (
     _functional_op,
@@ -81,6 +82,7 @@ mhc_deepgemm = importlib.import_module("mlops.providers.deepgemm.hyper_connectio
 FORWARD_OPERATORS = {
     "packed_residual_conv": inkling_activation.packed_residual_conv,
     "relative_gqa_fused": relative_gqa_fused,
+    "projected_relative_gqa": projected_relative_gqa,
     "sigmoid_gated_value": inkling_activation.sigmoid_gated_value,
     "residual_tap_mix": inkling_activation.residual_tap_mix,
     "routed_softcapped_swiglu": inkling_activation.routed_softcapped_swiglu,
@@ -151,6 +153,8 @@ BACKWARD_OPERATORS = {
     "packed_residual_conv_dx",
     "attention_residual_backward",
     "relative_gqa_fused_backward",
+    "projected_relative_gqa_backward",
+    "routed_softcapped_swiglu_backward",
     "relative_gqa_query_blocks_backward",
     "microscaled_expert_dgrad",
     "kimi_delta_attention_cula_sm90_bwd",
@@ -719,6 +723,21 @@ OPCHECK_CASES = (
             _parameter(2, 7, 16),
             _parameter(16, 1, 4),
             torch.arange(7, device="cuda")[None],
+        ),
+    ),
+    (
+        "projected_relative_gqa",
+        projected_relative_gqa,
+        lambda: (
+            _parameter(1, 4, 19, 16),
+            _parameter(1, 2, 19, 16),
+            _parameter(1, 2, 19, 16),
+            _parameter(1, 4, 19, 4),
+            _parameter(4, 7),
+            _parameter(1, 4, 19, 1),
+            torch.arange(19, device="cuda")[None],
+            5,
+            1,
         ),
     ),
     (

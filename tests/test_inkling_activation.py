@@ -119,3 +119,23 @@ def test_attention_output_gate(dtype):
     x, g = (torch.randn(2, 12, 48, dtype=dtype, requires_grad=True) for _ in range(2))
     expected = (x.float() * g.float().sigmoid()).to(dtype)
     compare_backward(sigmoid_gated_value(x, g), expected, (x, g))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("width", [63, 1152])
+def test_routed_softcap_backward_matches_interleaved_reference(width):
+    torch.manual_seed(14)
+    gu = torch.randn(
+        37, 2 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    gamma = torch.randn(37, 1, device="cuda", requires_grad=True)
+    gate, up = gu.float().reshape(37, width, 2).unbind(-1)
+    ref = (
+        ((gate / 4).tanh() * 4 * gate.sigmoid()) * ((up / 25).tanh() * 25) * gamma
+    ).to(gu.dtype)
+    out = routed_softcapped_swiglu(gu, gamma, 4.0, 25.0)
+    grad = torch.randn_like(out)
+    want = torch.autograd.grad(ref, (gu, gamma), grad)
+    got = torch.autograd.grad(out, (gu, gamma), grad)
+    for x, y in zip(got, want, strict=True):
+        assert (x.float() - y.float()).norm() <= 1e-4 * y.float().norm()

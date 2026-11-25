@@ -13,6 +13,7 @@ from .providers import ensure_implementations_registered
 _OPERATOR_MODULES = (
     "mlops.attention_residual",
     "mlops.relative_attention",
+    "mlops.projected_relative_attention",
     "mlops.inkling_activation",
     "mlops.l2_norm",
     "mlops.rms_norm",
