@@ -9,7 +9,13 @@ import pytest
 import torch
 
 import mlops
-from mlops import dynamic_residual_conv, groupwise_experts, inkling_activation, routing
+from mlops import (
+    dynamic_residual_conv,
+    groupwise_experts,
+    inkling_activation,
+    message_gate,
+    routing,
+)
 from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.l2_norm import l2_clip_scale
 from mlops.lora import grouped as lora_grouped
@@ -81,6 +87,7 @@ mhc_deepgemm = importlib.import_module("mlops.providers.deepgemm.hyper_connectio
 
 FORWARD_OPERATORS = {
     "dynamic_residual_conv": dynamic_residual_conv.dynamic_residual_conv,
+    "normalized_message_gate": message_gate._gate,
     "packed_residual_conv": inkling_activation.packed_residual_conv,
     "relative_gqa_fused": relative_gqa_fused,
     "projected_relative_gqa": projected_relative_gqa,
@@ -154,6 +161,7 @@ FORWARD_OPERATORS = {
 
 BACKWARD_OPERATORS = {
     "dynamic_residual_conv_backward",
+    "message_gate_backward_projections",
     "packed_residual_conv_dx",
     "attention_residual_backward",
     "attention_residual_streams_backward",
@@ -728,6 +736,20 @@ _LIMIT = 2.0
 
 OPCHECK_CASES = (
     (
+        "normalized_message_gate",
+        message_gate._gate,
+        lambda: (
+            _parameter(2, 7, 16),
+            _parameter(2, 7, 16),
+            _parameter(2, 7, 4).float(),
+            _parameter(16, 4).float(),
+            _parameter(16, 4).float(),
+            _parameter(16),
+            1e-6,
+            torch.bfloat16,
+        ),
+    ),
+    (
         "dynamic_residual_conv",
         dynamic_residual_conv.dynamic_residual_conv,
         lambda: (
@@ -812,7 +834,11 @@ OPCHECK_CASES = (
     (
         "attention_residual_streams",
         attention_residual_streams,
-        lambda: ([_parameter(2, 32), _parameter(2, 32)], _parameter(4, 32, dtype=torch.float32), 1e-5),
+        lambda: (
+            [_parameter(2, 32), _parameter(2, 32)],
+            _parameter(4, 32, dtype=torch.float32),
+            1e-5,
+        ),
     ),
     (
         "attention_residual",

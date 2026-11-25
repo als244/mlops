@@ -16,6 +16,7 @@ _OPERATOR_MODULES = (
     "mlops.projected_relative_attention",
     "mlops.inkling_activation",
     "mlops.dynamic_residual_conv",
+    "mlops.message_gate",
     "mlops.l2_norm",
     "mlops.rms_norm",
     "mlops.routing",

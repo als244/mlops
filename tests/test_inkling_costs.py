@@ -64,6 +64,21 @@ def cases(tokens):
     conv = tensor(hidden, 1, 4)
     for name in ("packed_residual_conv", "packed_residual_conv_dx"):
         yield name, (x, conv, pos), 10 * t * hidden, (x,)
+    gate_rank = 64
+    low = tensor(1, t, gate_rank, dtype=f32)
+    weight = tensor(hidden, gate_rank, dtype=f32)
+    yield (
+        "normalized_message_gate",
+        (x, x, low, weight, weight, gain, 1e-6, x.dtype),
+        t * (hidden * (4 * gate_rank + 10) + 3),
+        (x,),
+    )
+    yield (
+        "message_gate_backward_projections",
+        (x, low, weight, weight, gain),
+        t * hidden * (4 * gate_rank + 1),
+        (xf, xf, xf),
+    )
     kv_input = tensor(1, t, kv * d)
     static = tensor(4, kv * d)
     coeff = tensor(1, t, kv, 4)
