@@ -6,9 +6,10 @@ import triton.language as tl
 
 from .microscaling.blocks import _mxfp8_block
 from .microscaling.product import _power_of_two, _unpack_e2m1
-from .moe_grouped_gemm import _tile_prefix, _tiles, grouped_mm_dgrad, grouped_mm_out
+from .moe_grouped_gemm import _tile_prefix, _tiles, grouped_mm_out
 
 _DECODE_WORKSPACE_BYTES = 128 << 20
+_DGRAD_CHUNK_ROWS = 16_384
 
 
 @triton.jit
@@ -338,11 +339,10 @@ def _mxfp8_dgrad_rows(X, Out, K: tl.constexpr, SX: tl.constexpr, BLOCK: tl.const
 
 
 def prequantized_dgrad(grad, payload, scales, offsets, factor, seed):
-    """Round each transposed weight block once for this draw, then reuse it across rows."""
+    """Share the rounded weight bank across chunks of contiguous routed rows."""
     experts, k, packed = payload.shape
     n = packed * (2 if factor is not None else 1)
     weight = grad.new_empty((experts, k, n))
-    rows = torch.empty_like(grad, memory_format=torch.contiguous_format)
     _mxfp8_dgrad_weight[(triton.cdiv(n, 128), triton.cdiv(k, 32), experts)](
         payload.view(torch.uint8),
         scales.view(torch.uint8),
@@ -358,7 +358,21 @@ def prequantized_dgrad(grad, payload, scales, offsets, factor, seed):
         torch.cuda.get_device_capability(grad.device) >= (8, 9),
         128,
     )
-    _mxfp8_dgrad_rows[(grad.shape[0],)](
-        grad, rows, k, grad.stride(), triton.next_power_of_2(k)
-    )
-    return grouped_mm_dgrad(rows, weight, offsets)
+    rows = grad.shape[0]
+    rounded = grad.new_empty((min(rows, _DGRAD_CHUNK_ROWS), k))
+    output = grad.new_empty((rows, n))
+    tiles = _tiles(max(1, rows // experts), n, k, grad.dtype, grad.device)
+    for first in range(0, rows, _DGRAD_CHUNK_ROWS):
+        count = min(rows - first, _DGRAD_CHUNK_ROWS)
+        chunk = grad.narrow(0, first, count)
+        scratch = rounded[:count]
+        _mxfp8_dgrad_rows[(count,)](
+            chunk, scratch, k, chunk.stride(), triton.next_power_of_2(k)
+        )
+        # Clipping preserves empty experts and experts crossing a chunk boundary.
+        bounds = offsets if count == rows else (offsets - first).clamp_(0, count)
+        prefix = _tile_prefix(bounds, tiles[0])
+        grouped_mm_out(
+            scratch, weight, bounds, output.narrow(0, first, count), prefix, tiles
+        )
+    return output

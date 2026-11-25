@@ -291,8 +291,9 @@ def test_checkpoint_dispatch_matches_separate_gather_with_and_without_expert_lor
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
     reason="the checkpoint DGRAD recipe requires hardware E4M3 conversion",
 )
-def test_large_ragged_expert_dgrad_reuses_the_same_stochastic_draw(fp4):
+def test_large_ragged_expert_dgrad_reuses_the_same_stochastic_draw(fp4, monkeypatch):
     from mlops.groupwise_experts import _mx_dgrad
+    from mlops.kernels import groupwise_experts
     from mlops.kernels.groupwise_experts import grouped_product
 
     torch.manual_seed(174)
@@ -317,6 +318,7 @@ def test_large_ragged_expert_dgrad_reuses_the_same_stochastic_draw(fp4):
         )
         actual = _mx_dgrad(grad, payload, scales, offsets, factor, seed)
         torch.testing.assert_close(actual, expected)
-        assert torch.equal(
-            actual, _mx_dgrad(grad, payload, scales, offsets, factor, seed)
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(groupwise_experts, "_DGRAD_CHUNK_ROWS", 101)
+            chunked = _mx_dgrad(grad, payload, scales, offsets, factor, seed)
+        assert torch.equal(actual, chunked)
