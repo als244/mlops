@@ -105,6 +105,7 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "lora_grouped_linear_fwd": ((local,), ()),
         "lora_grouped_linear_bwd": ((local, None), (1,)),
         "lora_combine": ((flat,), ()),
+        "lora_sum_rows": ((flat,), ()),
         "lora_combine_bwd": ((local, flat), ()),
     }
     return tuple(

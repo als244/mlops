@@ -11,6 +11,32 @@ from torch.nn import functional as F
 from mlops import head_loss
 from mlops.lora import LoRAConfig, apply_lora, parameter_report
 from mlops.lora.grouped import grouped_linear
+from mlops.lora.routing import sum_rows
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("top_k", [1, 3, 8])
+def test_unweighted_expert_sum_and_gradient(device, top_k):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(173)
+    tokens, width = 13, 37
+    assignments = tokens * top_k
+    order = torch.randperm(assignments, device=device, dtype=torch.int32)
+    slots = torch.argsort(order).to(torch.int32).reshape(tokens, top_k)
+    y = torch.randn(width, assignments, dtype=torch.bfloat16, device=device).T
+    y.requires_grad_()
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: saved.append(t) or t, lambda t: t
+    ):
+        actual = sum_rows(y, order, slots)
+    expected = y[slots.long()].float().sum(1).to(y.dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(saved) == 2 and all(t.dtype == torch.int32 for t in saved)
+    grad = torch.randn(width, tokens, dtype=y.dtype, device=device).T
+    (dy,) = torch.autograd.grad(actual, y, grad)
+    torch.testing.assert_close(dy, grad[order.long() // top_k], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

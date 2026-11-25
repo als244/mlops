@@ -215,6 +215,29 @@ def _dispatch_autograd(ctx, grad):
 _dispatch.register_autograd(_dispatch_autograd, setup_context=_dispatch_context)
 
 
+@torch.library.custom_op("mlops::lora_sum_rows", mutates_args=())
+def sum_rows(y: torch.Tensor, order: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Sum expert assignment rows per token when the expert already applied its gate."""
+    return dispatch_backward(y.contiguous(), slots.contiguous())
+
+
+@sum_rows.register_fake
+def _sum_rows_fake(y, order, slots):
+    return _dispatch_backward_fake(y, slots)
+
+
+def _sum_rows_context(ctx, inputs, output):
+    _, order, slots = inputs
+    ctx.save_for_backward(order, slots)
+
+
+def _sum_rows_autograd(ctx, grad):
+    return _dispatch(grad, *ctx.saved_tensors), None, None
+
+
+sum_rows.register_autograd(_sum_rows_autograd, setup_context=_sum_rows_context)
+
+
 @torch.library.custom_op("mlops::lora_combine", mutates_args=())
 def _combine(
     y: torch.Tensor,
@@ -327,6 +350,11 @@ def _gather_flops(*args, out_val=None, **kwargs):
 @flop_formula(_dispatch_backward)
 def _dispatch_backward_flops(grad, slots, out_val=None):
     return slots.shape[0] * (slots.shape[1] - 1) * grad.shape[1]
+
+
+@flop_formula(sum_rows)
+def _sum_rows_flops(y, order, slots, out_val=None):
+    return _dispatch_backward_flops(y, slots)
 
 
 @flop_formula(_combine)

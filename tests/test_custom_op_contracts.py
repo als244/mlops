@@ -119,6 +119,7 @@ FORWARD_OPERATORS = {
     "lora_router_logits": lora_routing._router_logits,
     "lora_dispatch": lora_routing._dispatch,
     "lora_combine": lora_routing._combine,
+    "lora_sum_rows": lora_routing.sum_rows,
     "causal_conv_silu_fla_fwd": fla_hybrid._causal_forward_op,
     "causal_conv_silu_qkv_fla_fwd": fla_split_conv._forward,
     "cross_entropy_builtin_triton_fwd": cross_entropy._forward_op,
@@ -607,6 +608,12 @@ def _router_logits_args():
     return _parameter(8, 32), _parameter(4, 32, dtype=torch.float32)
 
 
+def _sum_rows_args():
+    order = torch.randperm(24, dtype=torch.int32, device="cuda")
+    slots = torch.argsort(order).to(torch.int32).reshape(8, 3)
+    return _parameter(24, 32), order, slots
+
+
 def _mx_expert_args(mode):
     x = _parameter(8, 64)
     payload = torch.randn(2, 64, 64, device="cuda").to(torch.float8_e4m3fn)
@@ -933,6 +940,7 @@ OPCHECK_CASES = (
         _sonicmoe_metadata_args,
     ),
     ("lora_router_logits", lora_routing._router_logits, _router_logits_args),
+    ("lora_sum_rows", lora_routing.sum_rows, _sum_rows_args),
     # The operators that carry a SwiGLU limit, with one that clips.
     *(
         (f"{name}_swiglu_limit", operator, partial(make, swiglu_limit=_LIMIT))

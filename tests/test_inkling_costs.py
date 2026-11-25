@@ -19,6 +19,12 @@ def cases(tokens):
     hidden, ff, experts, top_k, rank = 2304, 1152, 128, 8, 32
     a = t * top_k
     f32, i32, i64 = torch.float32, torch.int32, torch.int64
+    yield (
+        "lora_sum_rows",
+        (tensor(a, hidden), tensor(a, dtype=i32), tensor(t, top_k, dtype=i32)),
+        t * (top_k - 1) * hidden,
+        (tensor(t, hidden),),
+    )
     pos = tensor(1, t, dtype=i64)
     x = tensor(1, t, hidden)
     xf = tensor(1, t, hidden, dtype=f32)
