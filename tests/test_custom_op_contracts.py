@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import mlops
-from mlops import groupwise_experts, inkling_activation, routing
+from mlops import dynamic_residual_conv, groupwise_experts, inkling_activation, routing
 from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.l2_norm import l2_clip_scale
 from mlops.lora import grouped as lora_grouped
@@ -80,6 +80,7 @@ mhc_tilekernels = importlib.import_module(
 mhc_deepgemm = importlib.import_module("mlops.providers.deepgemm.hyper_connection")
 
 FORWARD_OPERATORS = {
+    "dynamic_residual_conv": dynamic_residual_conv.dynamic_residual_conv,
     "packed_residual_conv": inkling_activation.packed_residual_conv,
     "relative_gqa_fused": relative_gqa_fused,
     "projected_relative_gqa": projected_relative_gqa,
@@ -152,6 +153,7 @@ FORWARD_OPERATORS = {
 }
 
 BACKWARD_OPERATORS = {
+    "dynamic_residual_conv_backward",
     "packed_residual_conv_dx",
     "attention_residual_backward",
     "attention_residual_streams_backward",
@@ -725,6 +727,16 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    (
+        "dynamic_residual_conv",
+        dynamic_residual_conv.dynamic_residual_conv,
+        lambda: (
+            _parameter(2, 7, 16),
+            _parameter(4, 16),
+            _parameter(2, 7, 2, 4),
+            torch.arange(7, device="cuda")[None],
+        ),
+    ),
     (
         "packed_residual_conv",
         inkling_activation.packed_residual_conv,

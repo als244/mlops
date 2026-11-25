@@ -64,6 +64,16 @@ def cases(tokens):
     conv = tensor(hidden, 1, 4)
     for name in ("packed_residual_conv", "packed_residual_conv_dx"):
         yield name, (x, conv, pos), 10 * t * hidden, (x,)
+    kv_input = tensor(1, t, kv * d)
+    static = tensor(4, kv * d)
+    coeff = tensor(1, t, kv, 4)
+    yield "dynamic_residual_conv", (kv_input, static, coeff, pos), 13 * t * kv * d, (kv_input,)
+    for dx, dc in itertools.product((False, True), repeat=2):
+        work = t * kv * d * (int(dx or dc) + 12 * dx + 8 * dc) - dc * t * kv * 4
+        yield (
+            "dynamic_residual_conv_backward", (kv_input, kv_input, static, coeff, pos, dx, dc),
+            work, (kv_input if dx else None, coeff if dc else None),
+        )
     taps = tensor(1, t, hidden, 4)
     yield (
         "residual_tap_mix",
