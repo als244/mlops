@@ -1779,11 +1779,12 @@ The operator processes `chunk_size` query rows at a time and preserves visible k
 ### Attention residuals
 
 `mlops.attention_residual.attention_residual(states, queries, eps=1e-6)`
-mixes residual blocks independently for each token. FP32 states have shape
-`[..., blocks, hidden]`. Queries have shape `[hidden]` or `[queries, hidden]`.
-The result has shape `[..., queries, hidden]`. RMS normalization, scaled query
-scores and the softmax-weighted sum use the same FP32 operation in eager,
-saved and recomputed forwards. Gradients flow to the states and trainable queries.
+mixes residual blocks independently for each token. BF16 or FP32 states have shape
+`[..., blocks, hidden]`. FP32 queries have shape `[hidden]` or `[queries, hidden]`.
+The result has shape `[..., queries, hidden]` and the same dtype as the states.
+Forward and backward load the residuals into FP32 for RMS normalization, query
+scores, softmax, mixing and their derivatives. The state gradient is stored in
+the state dtype. Trainable queries have FP32 gradient accumulation and output.
 
 Contiguous CUDA inputs with up to eight streams, four learned queries and width up to 4096 use fused Triton kernels. The LoRA backward computes only the state gradient when the queries are frozen. Training the queries additionally reduces their tokenwise contributions. Other layouts use the FP32 PyTorch implementation.
 
@@ -1795,7 +1796,7 @@ The operations in `mlops.inkling_activation` preserve the checkpoint's rounding 
 over the last dimension and returns FP32 values. This lets subsequent gains and
 projections select their own cast point.
 
-`rms_gain_cast(x, weight, eps, dtype)` applies a learned gain in FP32 and casts once to the requested output dtype. The SM120 row kernel serves aligned 2,304-column FP32 activations with at least 4,096 rows, including interleaved Q/K/V streams. Its reduction order matches the PyTorch CUDA row mean on this geometry. Both the input and the gain support differentiation.
+`rms_gain_cast(x, weight, eps, dtype)` applies a learned gain in FP32 and casts once to the requested output dtype. The SM120 row kernel serves aligned 2,304-column BF16 and FP32 activations with at least 4,096 rows, including interleaved Q/K/V streams. Its reduction order matches the PyTorch CUDA FP32 row mean on this geometry. Both the input and the gain support differentiation.
 
 ### `sigmoid_topk`
 

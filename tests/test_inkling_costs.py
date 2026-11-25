@@ -1,5 +1,7 @@
 """Price Inkling operators through PyTorch's public counter on storage-free tensors."""
 
+import itertools
+
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -29,10 +31,10 @@ def cases(tokens):
     x = tensor(1, t, hidden)
     xf = tensor(1, t, hidden, dtype=f32)
     for blocks in (1, 6):
-        for queries in (1, 2):
-            states = tensor(1, t, blocks, hidden, dtype=f32)
+        for queries, storage in itertools.product((1, 2), (f32, torch.bfloat16)):
+            states = tensor(1, t, blocks, hidden, dtype=storage)
             q = tensor(queries, hidden, dtype=f32)
-            y = tensor(1, t, queries, hidden, dtype=f32)
+            y = tensor(1, t, queries, hidden, dtype=storage)
             args = (states, q, 1e-6)
             rows, scores = t * blocks, t * blocks * queries
             dot = 2 * scores * hidden

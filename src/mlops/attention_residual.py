@@ -20,21 +20,22 @@ def _weights(states, queries, eps):
 def attention_residual(
     states: torch.Tensor, queries: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
-    """Mix FP32 [..., blocks, hidden] states with one or more learned queries.
-
-    Keep RMS, score reduction and softmax on the same numerical path for eager,
-    saved and recomputed stages. A one-ULP change here can select a different
-    four-over-six scale in a downstream expert.
-    """
-    if states.dtype != torch.float32 or queries.dtype != torch.float32:
-        raise ValueError("attention residual states and queries require FP32")
+    """Mix BF16 or FP32 residual states in FP32 and store the result in the state dtype."""
+    if (
+        states.dtype not in (torch.bfloat16, torch.float32)
+        or queries.dtype != torch.float32
+    ):
+        raise ValueError(
+            "attention residuals require BF16 or FP32 states and FP32 queries"
+        )
     if states.is_cuda:
         from .kernels import attention_residual as kernel
 
         if kernel.supports(states, queries):
             return kernel.forward(states, queries, eps)
-    values, _, probs, _ = _weights(states, queries, eps)
-    return probs @ values
+    with torch.autocast(device_type=states.device.type, enabled=False):
+        values, _, probs, _ = _weights(states, queries, eps)
+        return (probs @ values).to(states.dtype)
 
 
 @attention_residual.register_fake
@@ -68,18 +69,22 @@ def _vjp(
             return kernel.backward(
                 grad, states, queries, eps, need_states, need_queries
             )
-    return _torch_vjp(grad, states, queries, eps, need_states, need_queries)
+    with torch.autocast(device_type=states.device.type, enabled=False):
+        return _torch_vjp(grad, states, queries, eps, need_states, need_queries)
 
 
 def _torch_vjp(grad, states, queries, eps, need_states, need_queries):
     values, query, probs, inv = _weights(states, queries, eps)
+    grad = grad.float()
     dp = grad @ values.transpose(-1, -2)
     scores = probs * (dp - (dp * probs).sum(-1, keepdim=True))
     scores = scores * states.shape[-1] ** -0.5
     ds = dq = None
     if need_states:
         dv = probs.transpose(-1, -2) @ grad + scores.transpose(-1, -2) @ query
-        ds = (dv - values * (dv * values).mean(-1, keepdim=True)) * inv
+        ds = ((dv - values * (dv * values).mean(-1, keepdim=True)) * inv).to(
+            states.dtype
+        )
     if need_queries:
         dq = (scores @ values).sum_to_size(query.shape).reshape_as(queries)
     return ds, dq

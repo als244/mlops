@@ -34,7 +34,9 @@ if triton is not None:
         base = X + row[:, None] * SX
         square = tl.full((BR, 128), 0, tl.float32)
         for start in tl.static_range(0, D, 128):
-            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0)
+            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0).to(
+                tl.float32
+            )
             square += x * x
         # ATen's 2304-column row mean combines four accumulators per lane
         # from left to right before reducing the 32 lanes. The sum order can
@@ -45,7 +47,9 @@ if triton is not None:
         mean = tl.sum(((a + b) + c) + d, 1) * (1.0 / D)
         inv = tl.rsqrt(mean + EPS)
         for start in tl.static_range(0, D, 128):
-            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0)
+            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0).to(
+                tl.float32
+            )
             y = x * inv[:, None]
             if W is not None:
                 y *= tl.load(W + start + lane).to(tl.float32)[None, :]
@@ -212,7 +216,7 @@ def can_use_fp32_row(x):
     return (
         triton is not None
         and x.is_cuda
-        and x.dtype == torch.float32
+        and x.dtype in (torch.float32, torch.bfloat16)
         and x.ndim in (2, 3)
         and x.shape[-1] == 2304
         and x.stride(-1) == 1

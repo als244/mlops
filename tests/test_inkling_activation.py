@@ -16,16 +16,20 @@ from mlops.inkling_activation import (
     reason="qualified SM120 FP32 row reduction",
 )
 @pytest.mark.parametrize("streams,offset", [(1, 0), (3, 0), (1, 1)])
-def test_fused_rms_preserves_checkpoint_rounding_and_weight_gradient(streams, offset):
+@pytest.mark.parametrize("storage_dtype", [torch.float32, torch.bfloat16])
+def test_fused_rms_preserves_checkpoint_rounding_and_weight_gradient(
+    streams, offset, storage_dtype
+):
     from mlops.rms_norm import rms_gain_cast, rms_normalize_fp32
 
     torch.manual_seed(37)
     h = 2304
-    bank = torch.randn(4099, streams * h + offset, device="cuda")
+    bank = torch.randn(4099, streams * h + offset, device="cuda").to(storage_dtype)
     x = bank[:, -h:].detach().requires_grad_()
     x.detach()[0].zero_()
     gain = torch.randn(h, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    ref = x * x.square().mean(-1, keepdim=True).add(1.0e-6).rsqrt()
+    raw = x.detach().float().requires_grad_()
+    ref = raw * raw.square().mean(-1, keepdim=True).add(1.0e-6).rsqrt()
     assert torch.equal(rms_normalize_fp32(x), ref)
     for dtype in (torch.bfloat16, torch.float32):
         expected = (ref * gain.float()).to(dtype)
@@ -34,9 +38,15 @@ def test_fused_rms_preserves_checkpoint_rounding_and_weight_gradient(streams, of
         grad = torch.randn_like(actual)
         dx, dw = torch.autograd.grad(actual, (x, gain), grad, retain_graph=True)
         ref_dx, ref_dw = torch.autograd.grad(
-            expected, (x, gain), grad, retain_graph=True
+            expected, (raw, gain), grad, retain_graph=True
         )
-        torch.testing.assert_close(dx, ref_dx, atol=2e-5, rtol=2e-6)
+        assert dx.dtype == storage_dtype
+        torch.testing.assert_close(
+            dx.float(),
+            ref_dx,
+            atol=2e-5,
+            rtol=2e-6 + (2**-8 if storage_dtype == torch.bfloat16 else 0),
+        )
         assert torch.equal(dw, ref_dw)
 
 

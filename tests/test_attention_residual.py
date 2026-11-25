@@ -37,6 +37,7 @@ def test_fp32_normalization_preserves_output_precision_and_input_gradient(dtype)
 
 @pytest.mark.parametrize("queries", [1, 3, 4])
 @pytest.mark.parametrize("query_grad", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     "device",
     [
@@ -50,28 +51,40 @@ def test_fp32_normalization_preserves_output_precision_and_input_gradient(dtype)
     ],
 )
 def test_attention_residual_matches_normalized_mixture_and_vjp(
-    queries, query_grad, device
+    queries, query_grad, dtype, device
 ):
     rng = torch.Generator(device=device).manual_seed(17)
     width = 2304 if device == "cuda" else 32
-    states = torch.randn(
-        2, 5, 3, width, device=device, generator=rng, requires_grad=True
+    states = (
+        torch.randn(2, 5, 3, width, device=device, generator=rng)
+        .to(dtype)
+        .requires_grad_()
     )
     shape = (width,) if queries == 1 else (queries, width)
     query = torch.randn(shape, device=device, generator=rng, requires_grad=query_grad)
-    x = torch.nn.functional.rms_norm(states, (width,), eps=1e-6)
+    fp32_states = states.detach().float().requires_grad_()
+    x = torch.nn.functional.rms_norm(fp32_states, (width,), eps=1e-6)
     logits = torch.einsum("...sh,qh->...qs", x, query.view(-1, width))
     expected = torch.einsum("...qs,...sh->...qh", (logits * width**-0.5).softmax(-1), x)
-    actual = attention_residual(states, query)
-    torch.testing.assert_close(actual, expected)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        actual = attention_residual(states, query)
+
+    def check_stored(result, reference, storage_dtype):
+        assert result.dtype == storage_dtype
+        if storage_dtype == torch.bfloat16:
+            # Allow one final round-to-nearest and FP32 reduction-order differences.
+            torch.testing.assert_close(result.float(), reference, rtol=2**-8, atol=3e-6)
+        else:
+            torch.testing.assert_close(result, reference)
+
+    check_stored(actual, expected, dtype)
     changed = states.detach().clone()
     changed[:, :3] *= -3
     assert torch.equal(attention_residual(changed, query)[:, 3:], actual[:, 3:])
-    upstream = torch.randn(actual.shape, generator=rng, device=device)
+    upstream = torch.randn(actual.shape, generator=rng, device=device).to(dtype)
     inputs = (states, query) if query_grad else (states,)
-    for a, b in zip(
-        torch.autograd.grad(actual, inputs, upstream),
-        torch.autograd.grad(expected, inputs, upstream),
-        strict=True,
-    ):
-        torch.testing.assert_close(a, b)
+    reference_inputs = (fp32_states, query) if query_grad else (fp32_states,)
+    gradients = torch.autograd.grad(actual, inputs, upstream)
+    references = torch.autograd.grad(expected, reference_inputs, upstream.float())
+    for grad, ref, operand in zip(gradients, references, inputs, strict=True):
+        check_stored(grad, ref, operand.dtype)

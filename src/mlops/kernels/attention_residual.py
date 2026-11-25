@@ -11,7 +11,7 @@ def _residual_states(
 ):
     mask = (streams[:, None] < S) & (features[None, :] < D)
     address = (row * S + streams[:, None]) * D + features[None, :]
-    raw = tl.load(X + address, mask, other=0.0)
+    raw = tl.load(X + address, mask, other=0.0).to(tl.float32)
     inverse = tl.rsqrt(tl.sum(raw * raw, axis=1) / D + EPS)
     return raw * inverse[:, None], inverse
 
@@ -68,7 +68,7 @@ def _attention_residual_bwd(
     dv = tl.full((BS, BD), 0, tl.float32)
     for i in tl.static_range(NQ):
         query = tl.load(Q + i * D + d, d < D, other=0.0)
-        grad = tl.load(Grad + (row * NQ + i) * D + d, d < D, other=0.0)
+        grad = tl.load(Grad + (row * NQ + i) * D + d, d < D, other=0.0).to(tl.float32)
         prob = _residual_prob(value, query, s, S, D)
         dp = tl.sum(value * grad[None, :], axis=1)
         ds = prob * (dp - tl.sum(dp * prob, axis=0)) * (D**-0.5)
@@ -123,7 +123,7 @@ def backward(grad, states, queries, eps, need_states, need_queries):
     s, d = states.shape[-2:]
     rows, nq = states.numel() // (s * d), queries.numel() // d
     dx = torch.empty_like(states) if need_states else None
-    partial = states.new_empty((rows, nq, d)) if need_queries else None
+    partial = queries.new_empty((rows, nq, d)) if need_queries else None
     if rows:
         _attention_residual_bwd[(rows,)](
             states,
