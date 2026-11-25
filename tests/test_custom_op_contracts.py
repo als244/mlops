@@ -161,7 +161,7 @@ FORWARD_OPERATORS = {
 
 BACKWARD_OPERATORS = {
     "dynamic_residual_conv_backward",
-    "message_gate_backward_projections",
+    "message_gate_backward_rows",
     "packed_residual_conv_dx",
     "attention_residual_backward",
     "attention_residual_streams_backward",

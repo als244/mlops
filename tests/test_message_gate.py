@@ -78,12 +78,38 @@ def test_exported_gate_replays_projections_in_backward():
     exported = torch.export.export(Gate(), inputs, strict=False).module()
     targets = {n.target for n in exported.graph.nodes}
     assert torch.ops.mlops.normalized_message_gate.default in targets
-    assert torch.ops.mlops.message_gate_backward_projections.default not in targets
+    assert torch.ops.mlops.message_gate_backward_rows.default not in targets
 
     def gradients(*args):
         return torch.autograd.grad(exported(*args).sum(), args)
 
     grad_graph = make_fx(gradients)(*inputs)
-    assert torch.ops.mlops.message_gate_backward_projections.default in {
+    assert torch.ops.mlops.message_gate_backward_rows.default in {
         n.target for n in grad_graph.graph.nodes
     }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_fused_derivative_at_checkpoint_width():
+    torch.manual_seed(27)
+    rows, width, rank = 29, 2304, 64
+
+    def rand(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, device="cuda", dtype=dtype)
+
+    x = rand(1, rows, 3, width)[:, :, 1].requires_grad_()
+    m = rand(1, rows, 4, width)[:, :, 2].requires_grad_()
+    low = rand(1, rows, rank, dtype=torch.float32).requires_grad_()
+    fw, gw = (rand(width, rank, dtype=torch.float32) * 0.02 for _ in range(2))
+    norm, dy = 1 + rand(width) * 0.02, rand(1, rows, width)
+    args = (x, m, low, fw, gw, norm, 1e-6, torch.bfloat16)
+    expected, actual = reference(*args), normalized_message_gate(*args)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    inputs = (x, m, low)
+    for a, b in zip(
+        torch.autograd.grad(actual, inputs, dy),
+        torch.autograd.grad(expected, inputs, dy),
+        strict=True,
+    ):
+        error = torch.linalg.vector_norm((a.float() - b.float()).double())
+        assert error <= 3e-4 * torch.linalg.vector_norm(b.double())

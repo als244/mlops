@@ -73,21 +73,31 @@ def cases(tokens):
         t * (hidden * (4 * gate_rank + 10) + 3),
         (x,),
     )
-    yield (
-        "message_gate_backward_projections",
-        (x, low, weight, weight, gain),
-        t * hidden * (4 * gate_rank + 1),
-        (xf, xf, xf),
-    )
+    for need_norm in (False, True):
+        yield (
+            "message_gate_backward_rows",
+            (x, x, x, low, weight, weight, gain, 1e-6, need_norm),
+            t * hidden * (4 * gate_rank + 26)
+            + 2 * t
+            + need_norm * (2 * t - 1) * hidden,
+            (x, x, xf, xf, gain if need_norm else None),
+        )
     kv_input = tensor(1, t, kv * d)
     static = tensor(4, kv * d)
     coeff = tensor(1, t, kv, 4)
-    yield "dynamic_residual_conv", (kv_input, static, coeff, pos), 13 * t * kv * d, (kv_input,)
+    yield (
+        "dynamic_residual_conv",
+        (kv_input, static, coeff, pos),
+        13 * t * kv * d,
+        (kv_input,),
+    )
     for dx, dc in itertools.product((False, True), repeat=2):
         work = t * kv * d * (int(dx or dc) + 12 * dx + 8 * dc) - dc * t * kv * 4
         yield (
-            "dynamic_residual_conv_backward", (kv_input, kv_input, static, coeff, pos, dx, dc),
-            work, (kv_input if dx else None, coeff if dc else None),
+            "dynamic_residual_conv_backward",
+            (kv_input, kv_input, static, coeff, pos, dx, dc),
+            work,
+            (kv_input if dx else None, coeff if dc else None),
         )
     taps = tensor(1, t, hidden, 4)
     yield (
@@ -230,27 +240,37 @@ def test_inkling_registered_costs(tokens):
             assert tuple(map(port, outputs)) == tuple(map(port, expected_outputs)), name
 
 
-@pytest.mark.parametrize("needs,query_grad", [([True, True, True], True), ([False, True, True], False), ([False]*3, True), ([False]*3, False)])
+@pytest.mark.parametrize(
+    "needs,query_grad",
+    [
+        ([True, True, True], True),
+        ([False, True, True], False),
+        ([False] * 3, True),
+        ([False] * 3, False),
+    ],
+)
 def test_separate_residual_costs_price_live_streams(needs, query_grad):
     with FakeTensorMode():
         tokens, width, nq = 8192, 2304, 4
-        states = [tensor(tokens,width) for _ in needs]
-        q = tensor(nq,width,dtype=torch.float32)
+        states = [tensor(tokens, width) for _ in needs]
+        q = tensor(nq, width, dtype=torch.float32)
         ops = torch.ops.mlops
         with FlopCounterMode(display=False) as forward:
-            y = ops.attention_residual_streams(states,q,1e-6)
+            y = ops.attention_residual_streams(states, q, 1e-6)
         rows = tokens * len(states)
-        work = rows * (3 * (width+1) + nq * (4 * width+5))
+        work = rows * (3 * (width + 1) + nq * (4 * width + 5))
         assert forward.get_total_flops() == work
-        assert y.shape == (tokens,nq,width) and y.dtype == torch.bfloat16
+        assert y.shape == (tokens, nq, width) and y.dtype == torch.bfloat16
         with FlopCounterMode(display=False) as backward:
-            dx,dq = ops.attention_residual_streams_backward(y,states,q,1e-6,needs,query_grad)
-        expected = (work+5*rows*nq if any(needs) or query_grad else 0)
-        expected += tokens*sum(needs)*(width*(4*nq+6)+1)
+            dx, dq = ops.attention_residual_streams_backward(
+                y, states, q, 1e-6, needs, query_grad
+            )
+        expected = work + 5 * rows * nq if any(needs) or query_grad else 0
+        expected += tokens * sum(needs) * (width * (4 * nq + 6) + 1)
         if query_grad:
-            expected += 2*rows*width*nq + (tokens-1)*q.numel()
+            expected += 2 * rows * width * nq + (tokens - 1) * q.numel()
         assert backward.get_total_flops() == expected
-        assert sum(x.nbytes for x in dx) == sum(needs)*states[0].nbytes
+        assert sum(x.nbytes for x in dx) == sum(needs) * states[0].nbytes
         assert (dq is not None) == query_grad
         if query_grad:
             assert dq.shape == q.shape and dq.dtype == q.dtype
@@ -326,7 +346,12 @@ def test_objective_counts_softcap_and_exposed_tensors(needs, rank):
         fields = [tensor(t, dtype=torch.bool), tensor(t, dtype=torch.float32)]
         seed_bytes = 2 * t * k * dx + 4 * (v * k * dw + rank * k * da + v * rank * db)
         inputs = 2 * (t * k + v * k + rank * (k + v)) + (8 + 1 + 4) * t
-        common = {"objective": "cross_entropy", "inputs": fields, "lora_a": a, "lora_b": b}
+        common = {
+            "objective": "cross_entropy",
+            "inputs": fields,
+            "lora_a": a,
+            "lora_b": b,
+        }
         normal = estimate_implementation("head_objective", x, w, ids, **common)
         capped = estimate_implementation(
             "head_objective",

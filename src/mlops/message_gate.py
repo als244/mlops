@@ -1,44 +1,89 @@
-"""Normalized cross-pass gates with compact activations for training."""
+"""Normalized cross-pass gate with a compact backward context."""
 
 import torch
 from torch.nn import functional as F
 
 from .dispatch.costs import flop_formula
-from .rms_norm import _normalized_fp32, rms_gain_cast
+from .rms_norm import rms_gain_cast
 
 
-@torch.library.custom_op("mlops::message_gate_backward_projections", mutates_args=())
-def _backward_projections(
+@torch.library.custom_op(
+    "mlops::message_gate_backward_rows",
+    mutates_args=(),
+    schema="(Tensor grad, Tensor state, Tensor message, Tensor low, Tensor forget_weight, Tensor gain_weight, Tensor norm_weight, float eps, bool norm_grad) -> (Tensor, Tensor, Tensor, Tensor, Tensor?)",
+)
+def _backward_rows(
     grad: torch.Tensor,
+    state: torch.Tensor,
+    message: torch.Tensor,
     low: torch.Tensor,
     forget_weight: torch.Tensor,
     gain_weight: torch.Tensor,
     norm_weight: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Coupling the projection replay to the incoming RMS cotangent keeps the two
-    # wide GEMMs at their backward use, including within a combined recompute task.
-    if grad.dtype == torch.float64:
-        grad = grad.float()
+    eps: float,
+    norm_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    # The two FP32 GEMMs run only when the normalized gate's cotangent is available.
+    forget = F.linear(low, forget_weight)
+    gain = F.linear(low, gain_weight)
+    if state.is_cuda and 0 < state.shape[-1] <= 8192:
+        from .kernels.message_gate import backward_rows
+
+        return backward_rows(
+            grad, state, message, forget, gain, norm_weight, eps, norm_grad
+        )
+    forget, gain = forget.tanh(), gain.tanh()
+    mix = (1 - forget) * state.float() + gain * message.float()
+    inv = (mix.square().mean(-1, keepdim=True) + eps).rsqrt()
+    y = mix * inv
+    scaled = grad.float() * norm_weight.float()
+    dmix = (scaled - (scaled * y).mean(-1, keepdim=True) * y) * inv
     return (
-        F.linear(low, forget_weight),
-        F.linear(low, gain_weight),
-        (grad * norm_weight.float()).contiguous(),
+        (dmix * (1 - forget)).to(state.dtype),
+        (dmix * gain).to(message.dtype),
+        torch.ops.aten.tanh_backward(-(dmix * state.float()), forget),
+        torch.ops.aten.tanh_backward(dmix * message.float(), gain),
+        (grad.float() * y).sum_to_size(norm_weight.shape).to(norm_weight.dtype)
+        if norm_grad
+        else None,
     )
 
 
-@_backward_projections.register_fake
-def _fake(grad, low, forget_weight, gain_weight, norm_weight):
+@_backward_rows.register_fake
+def _fake(
+    grad, state, message, low, forget_weight, gain_weight, norm_weight, eps, norm_grad
+):
     return (
-        low.new_empty((*low.shape[:-1], forget_weight.shape[0])),
-        low.new_empty((*low.shape[:-1], gain_weight.shape[0])),
-        grad.new_empty(grad.shape, dtype=torch.float32),
+        state.new_empty(state.shape),
+        message.new_empty(message.shape),
+        low.new_empty(state.shape),
+        low.new_empty(message.shape),
+        norm_weight.new_empty(norm_weight.shape) if norm_grad else None,
     )
 
 
-@flop_formula(_backward_projections)
-def _work(grad, low, forget_weight, gain_weight, norm_weight, *, out_val=None):
+@flop_formula(_backward_rows)
+def _work(
+    grad,
+    state,
+    message,
+    low,
+    forget_weight,
+    gain_weight,
+    norm_weight,
+    eps,
+    norm_grad,
+    *,
+    out_val=None,
+):
+    n, width = state.numel(), state.shape[-1]
+    rows = n // width
+    # Two expanded GEMMs, two tanh, blend, RMS and its VJP, and four gate derivatives.
     return (
-        2 * low.numel() * (forget_weight.shape[0] + gain_weight.shape[0]) + grad.numel()
+        4 * n * low.shape[-1]
+        + 26 * n
+        + 2 * rows
+        + int(norm_grad) * max(0, 2 * n - width)
     )
 
 
@@ -122,32 +167,14 @@ class _NormalizedMessageGate(torch.autograd.Function):
     def backward(ctx, grad):
         state, message, low, fw, gw, norm = ctx.saved_tensors
         ds, dm, dl, df, dg, dn, _, _ = ctx.needs_input_grad
-        forget, gain, scaled = _backward_projections(grad, low, fw, gw, norm)
-        forget, gain = forget.tanh(), gain.tanh()
-        keep = 1 - forget
-        mix = keep * state.float() + gain * message.float()
-        y, inv = _normalized_fp32(mix, ctx.eps)
-        dmix = (scaled - (scaled * y).mean(-1, keepdim=True) * y) * inv
-        dx = (dmix * keep).to(state.dtype) if ds else None
-        dmsg = (dmix * gain).to(message.dtype) if dm else None
-        dnorm = (
-            (grad.float() * y).sum_to_size(norm.shape).to(norm.dtype) if dn else None
+        xs, ms, forget, gain, dnorm = _backward_rows(
+            grad, state, message, low, fw, gw, norm, ctx.eps, dn
         )
-        dforget = (
-            torch.ops.aten.tanh_backward(-(dmix * state.float()), forget)
-            if dl or df
-            else None
-        )
-        dgain = (
-            torch.ops.aten.tanh_backward(dmix * message.float(), gain)
-            if dl or dg
-            else None
-        )
-        dlow = dgain @ gw + dforget @ fw if dl else None
+        dlow = gain @ gw + forget @ fw if dl else None
         flat = low.reshape(-1, low.shape[-1])
-        dfw = dforget.reshape(-1, fw.shape[0]).T @ flat if df else None
-        dgw = dgain.reshape(-1, gw.shape[0]).T @ flat if dg else None
-        return dx, dmsg, dlow, dfw, dgw, dnorm, None, None
+        dfw = forget.reshape(-1, fw.shape[0]).T @ flat if df else None
+        dgw = gain.reshape(-1, gw.shape[0]).T @ flat if dg else None
+        return xs if ds else None, ms if dm else None, dlow, dfw, dgw, dnorm, None, None
 
 
 _gate.register_autograd(
