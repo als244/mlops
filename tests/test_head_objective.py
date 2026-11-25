@@ -84,6 +84,61 @@ CASES = (
 )
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA required"
+                ),
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("fp32_projection", [False, True])
+@pytest.mark.parametrize("train_head", [False, True])
+def test_softcapped_head_uses_bounded_seeds_and_matches_logits(
+    device, fp32_projection, train_head
+):
+    torch.manual_seed(41)
+    x = torch.randn(17, 32, device=device, dtype=torch.bfloat16).requires_grad_()
+    w = torch.randn(79, 32, device=device, dtype=x.dtype).requires_grad_(train_head)
+    ids = torch.arange(17, device=device) + 1
+    ids[4] = -100
+    mask = torch.arange(17, device=device) % 3 != 0
+    weights = torch.linspace(0.01, 0.3, 17, device=device)
+    loss, values = head_objective(
+        x,
+        w,
+        ids,
+        objective="cross_entropy",
+        inputs=(mask, weights),
+        chunk_size=5,
+        fp32_projection=fp32_projection,
+        logit_softcap=3.0,
+    )
+    # BF16 operands are exactly representable in FP32. Use a dense projection
+    # independent of the bounded provider, including saturation and a tail.
+    projected = x.float() @ w.float().T if fp32_projection else (x @ w.T).float()
+    logits = 3 * (projected / 3).tanh()
+    reference = -F.cross_entropy(logits, ids, reduction="none")
+    expected = -(reference * mask * weights).sum()
+    dx, dw, da, db = loss.grad_fn.saved_tensors
+    assert dx.shape == x.shape and da is None and db is None
+    assert (dw is None) == (not train_head)
+    torch.testing.assert_close(values, reference, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(loss, expected, atol=1e-5, rtol=1e-5)
+    wrt = (x, w) if train_head else (x,)
+    actual = torch.autograd.grad(loss, wrt, 0.75 * torch.ones_like(loss))
+    target = torch.autograd.grad(expected, wrt, 0.75 * torch.ones_like(expected))
+    for found, wanted in zip(actual, target, strict=True):
+        assert (found.float() - wanted.float()).norm() <= 0.012 * wanted.float().norm()
+
+
 def _functions(name):
     if name == "cross_entropy":
         return name, weighted

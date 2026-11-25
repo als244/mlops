@@ -19,6 +19,11 @@ from ...kernels.cross_entropy import (
 from ...kernels.head import default_head_chunk_size
 from ...kernels.matmul import add_product_
 from ...kernels.objectives.head import fused_head_objective
+from ...kernels.router import (
+    router_input_gradient,
+    router_logits,
+    router_weight_gradient,
+)
 from ...objectives._head import BUILTINS, evaluate, validate
 from .head import _common_support
 from .lora_head import _scale
@@ -53,7 +58,9 @@ def _objective_name(function):
     return name
 
 
-def _supports(hidden, head_weight, targets, *, surface, **_kwargs):
+def _supports(
+    hidden, head_weight, targets, *, surface, fp32_projection=False, **_kwargs
+):
     if surface == "explicit":
         return SupportResult.no(
             "head objective exposes its saved-gradient autograd path"
@@ -61,8 +68,10 @@ def _supports(hidden, head_weight, targets, *, surface, **_kwargs):
     common = _common_support(hidden, head_weight, targets)
     if not common:
         return common
-    if not hidden.is_floating_point() or hidden.dtype != head_weight.dtype:
-        return SupportResult.no("hidden and head_weight must share a floating dtype")
+    if not hidden.is_floating_point() or not head_weight.is_floating_point():
+        return SupportResult.no("hidden and head_weight must be floating tensors")
+    if not fp32_projection and hidden.dtype != head_weight.dtype:
+        return SupportResult.no("ordinary projection requires matching operand dtypes")
     if targets.dtype not in (torch.int32, torch.int64):
         return SupportResult.no("targets must be int32 or int64")
     return common
@@ -139,6 +148,8 @@ def _run(
     chunk,
     grad_dtype,
     needs,
+    fp32_projection=False,
+    logit_softcap=None,
 ):
     rows, width = targets.numel(), hidden.shape[-1]
     x, labels = hidden.reshape(rows, width), targets.reshape(rows).long()
@@ -168,7 +179,7 @@ def _run(
         for start in range(0, rows, chunk):
             stop = min(rows, start + chunk)
             part = x[start:stop]
-            logits = part @ weight.T
+            logits = router_logits(part, weight) if fp32_projection else part @ weight.T
             reduced = None
             if a is not None:
                 reduced = part @ a.T
@@ -184,8 +195,13 @@ def _run(
                     need_gradient=training,
                     logprobs=logprobs[start:stop],
                     losses=row_losses[start:stop],
+                    logit_softcap=logit_softcap,
+                    gradient_dtype=logits.dtype if dw is not None else part.dtype,
                 )
             else:
+                if logit_softcap is not None:
+                    normalized = (logits.float() / logit_softcap).tanh()
+                    logits = normalized * logit_softcap
                 current, lse = _logprobs(logits, labels[start:stop])
                 partial, gradient = (
                     evaluate(objective, current, row_inputs, controls)
@@ -203,15 +219,30 @@ def _run(
                     if training
                     else None
                 )
+                if logit_softcap is not None:
+                    if training:
+                        dz.mul_(1 - normalized.square())
+                    del normalized
             if training:
+                if not fp32_projection:
+                    dz = dz.to(part.dtype)
                 if dw is not None:
-                    add_product_(dw, dz.T, part)
+                    if fp32_projection and dw.dtype == torch.float32:
+                        router_weight_gradient(dz, part, dw.dtype, accumulator=dw)
+                    elif fp32_projection:
+                        dw.add_(router_weight_gradient(dz, part, dw.dtype))
+                    else:
+                        add_product_(dw, dz.T, part)
                 if dx is not None:
-                    dx[start:stop].copy_(dz @ weight)
+                    dx[start:stop].copy_(
+                        router_input_gradient(dz, weight, part)
+                        if fp32_projection
+                        else dz @ weight
+                    )
                 if a is not None:
                     # Ordinary LoRA scales the output in activation precision.
                     # Apply that same cast before the two factor VJPs.
-                    du = dz * scale
+                    du = dz.to(part.dtype) * scale
                     if db is not None:
                         add_product_(db, du.T, reduced)
                     if da is not None or dx is not None:
@@ -235,7 +266,8 @@ def _run(
     schema=(
         "(Tensor hidden, Tensor weight, Tensor targets, Tensor? a, Tensor? b, "
         "float scale, str objective, Tensor[] inputs, Tensor[] controls, "
-        "SymInt chunk, ScalarType? grad_dtype, bool[] needs) "
+        "SymInt chunk, ScalarType? grad_dtype, bool[] needs, *, "
+        "bool fp32_projection=False, float? logit_softcap=None) "
         "-> (Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?)"
     ),
 )
@@ -252,6 +284,9 @@ def _forward_op(
     chunk,
     grad_dtype,
     needs,
+    *,
+    fp32_projection=False,
+    logit_softcap=None,
 ):
     return _run(
         hidden,
@@ -266,6 +301,8 @@ def _forward_op(
         chunk,
         grad_dtype,
         needs,
+        fp32_projection,
+        logit_softcap,
     )
 
 
@@ -283,6 +320,9 @@ def _forward_fake(
     chunk,
     grad_dtype,
     needs,
+    *,
+    fp32_projection=False,
+    logit_softcap=None,
 ):
     return (
         hidden.new_empty((), dtype=torch.float32),
@@ -302,7 +342,7 @@ def _forward_fake(
     )
 
 
-def _setup_context(ctx, inputs, output):
+def _setup_context(ctx, inputs, keyword_only_inputs, output):
     _loss, logprobs, *seeds = output
     ctx.save_for_backward(*seeds)
     ctx.input_count, ctx.control_count = len(inputs[7]), len(inputs[8])
@@ -327,6 +367,8 @@ def _forward_flops(
     chunk,
     grad_dtype,
     needs,
+    fp32_projection=False,
+    logit_softcap=None,
     out_val=None,
     **_kwargs,
 ):
@@ -380,6 +422,8 @@ def apply(
     lora_b=None,
     scale=1.0,
     chunk_size=None,
+    fp32_projection=False,
+    logit_softcap=None,
 ):
     objective = _objective_name(objective)
     if objective in BUILTINS:
@@ -406,6 +450,8 @@ def apply(
         chunk,
         weight_gradient_dtype(),
         needs,
+        fp32_projection=fp32_projection,
+        logit_softcap=logit_softcap,
     )
     return loss, logprobs
 

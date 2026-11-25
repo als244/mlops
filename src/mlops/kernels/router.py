@@ -93,20 +93,25 @@ def router_weight_gradient(
     grad_logits: torch.Tensor,
     hidden: torch.Tensor,
     dtype: torch.dtype,
+    *,
+    accumulator: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``grad_logits.T @ hidden`` summed in fp32 and written at ``dtype``,
     the cotangent carried as two bf16 pieces when the activation is
-    bf16/fp16 so the fp32 master's gradient keeps fp32 quality."""
+    bf16/fp16 so the fp32 master's gradient keeps fp32 quality. A supplied
+    fp32 accumulator receives the products in place across row chunks."""
     operands = operand_dtype(hidden)
-    if operands is torch.float32:
-        return product_at(
-            grad_logits.to(torch.float32).t(), hidden.to(torch.float32), torch.float32
-        ).to(dtype)
     rows = hidden.to(operands)
     high = grad_logits.to(operands)
-    gradient = product_at(high.t(), rows, torch.float32)
-    residue = (grad_logits.to(torch.float32) - high.to(torch.float32)).to(operands)
-    add_product_(gradient, residue.t(), rows)
+    if accumulator is not None:
+        if accumulator.dtype != torch.float32 or dtype != torch.float32:
+            raise ValueError("router weight-gradient accumulation requires fp32")
+        gradient = add_product_(accumulator, high.t(), rows)
+    else:
+        gradient = product_at(high.t(), rows, torch.float32)
+    if operands is not torch.float32:
+        residue = (grad_logits.to(torch.float32) - high.to(torch.float32)).to(operands)
+        add_product_(gradient, residue.t(), rows)
     return gradient.to(dtype)
 
 

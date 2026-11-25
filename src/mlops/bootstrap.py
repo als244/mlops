@@ -11,7 +11,14 @@ from importlib import import_module
 from .providers import ensure_implementations_registered
 
 _OPERATOR_MODULES = (
+    "mlops.attention_residual",
+    "mlops.relative_attention",
+    "mlops.inkling_activation",
+    "mlops.l2_norm",
+    "mlops.rms_norm",
+    "mlops.routing",
     "mlops.kernels.router_op",
+    "mlops.groupwise_experts",
     "mlops.lora.grouped",
     "mlops.lora.routing",
     "mlops.providers.sonicmoe.lora",

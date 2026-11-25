@@ -1,0 +1,109 @@
+import pytest
+import torch
+
+from mlops.relative_attention import relative_gqa_fused, relative_gqa_query_blocks
+
+
+def dense_relative_attention(q, k, v, profile, sink, positions, window):
+    tokens = q.shape[2]
+    i = torch.arange(tokens, device=q.device)
+    age = i[:, None] - i[None, :]
+    copies = q.shape[1] // k.shape[1]
+    scores = (q @ k.repeat_interleave(copies, 1).transpose(-1, -2)) * q.shape[
+        -1
+    ] ** -0.5
+    extent = profile.shape[-1]
+    bias = profile.gather(-1, age.clamp(0, extent - 1).expand_as(scores))
+    scores = scores + bias.masked_fill((age < 0) | (age >= extent), 0)
+    visible = (age >= 0) & (age <= positions[:, None, :, None])
+    if window:
+        visible &= age < window
+    logits = torch.cat([scores.masked_fill(~visible, -torch.inf), sink], dim=-1)
+    prob = logits.float().softmax(dim=-1)[..., :-1].to(q.dtype)
+    return prob @ v.repeat_interleave(copies, 1)
+
+
+@pytest.mark.parametrize("window", [0, 5])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_query_blocks_match_dense_across_packed_boundaries_and_tail(
+    window, device, dtype
+):
+    torch.manual_seed(1181)
+
+    def operand(*shape):
+        return torch.randn(*shape, device=device, dtype=dtype, requires_grad=True)
+
+    q, k, v = operand(2, 4, 17, 12), operand(2, 2, 17, 12), operand(2, 2, 17, 12)
+    profiles, sink = operand(2, 4, 17, 7), operand(2, 4, 17, 1)
+    positions = torch.tensor(
+        [[*range(7), *range(10)], [*range(9), *range(8)]], device=device
+    )
+    args = (q, k, v, profiles, sink, positions, window)
+    expected = dense_relative_attention(*args)
+    actual = relative_gqa_query_blocks(*args, 6)
+    grad = torch.randn_like(actual)
+    inputs = (q, k, v, profiles, sink)
+    # Both the block boundary (6) and a document boundary lie inside a length-five window.
+    for observed, reference in zip(
+        (actual, *torch.autograd.grad(actual, inputs, grad)),
+        (expected, *torch.autograd.grad(expected, inputs, grad)),
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            observed,
+            reference,
+            rtol=2e-5 if dtype == torch.float32 else 8e-3,
+            atol=1e-6 if dtype == torch.float32 else 8e-3,
+        )
+
+
+@pytest.mark.parametrize("window", [0, 60])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_learned_sink_bias_and_packed_tail(window):
+    torch.manual_seed(339)
+    tokens = 267
+
+    def operand(heads, width):
+        return (
+            torch.randn(1, tokens, heads, width, device="cuda", dtype=torch.bfloat16)
+            .transpose(1, 2)
+            .requires_grad_()
+        )
+
+    inputs = (
+        operand(4, 32),
+        operand(2, 32),
+        operand(2, 32),
+        operand(4, 67),
+        operand(4, 1),
+    )
+    positions = torch.cat([torch.arange(113), torch.arange(tokens - 113)], dim=0)[
+        None
+    ].cuda()
+    actual = relative_gqa_fused(*inputs, positions, window)
+    dense = dense_relative_attention(*inputs, positions, window)
+    cotangent = torch.randn_like(dense)
+    for x, y in zip(
+        (actual, *torch.autograd.grad(actual, inputs, cotangent)),
+        (dense, *torch.autograd.grad(dense, inputs, cotangent)),
+        strict=True,
+    ):
+        assert (x.float() - y.float()).norm() / y.float().norm() < 0.012
+    changed = inputs[2].detach().clone()
+    changed[:, :, :113] = 55
+    other = relative_gqa_fused(
+        inputs[0], inputs[1], changed, *inputs[3:], positions, window
+    )
+    assert torch.equal(actual[:, :, 113:], other[:, :, 113:])

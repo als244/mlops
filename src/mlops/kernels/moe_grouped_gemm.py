@@ -70,6 +70,9 @@ if triton is not None:
         BN: tl.constexpr,
         BK: tl.constexpr,
         FP32_PRECISION: tl.constexpr,
+        order=None,
+        TOP_K: tl.constexpr = 1,
+        ORDER_STRIDE: tl.constexpr = 1,
     ):
         program_m = tl.program_id(0)
         program_n = tl.program_id(1)
@@ -92,6 +95,11 @@ if triton is not None:
         )
         rows = row_start + tl.arange(0, BM).to(tl.int64)
         row_mask = rows < segment_end
+        input_rows = rows
+        if order is not None:
+            input_rows = (
+                tl.load(order + rows * ORDER_STRIDE, row_mask, other=0) // TOP_K
+            ).to(tl.int64)
         columns = (program_n * BN + tl.arange(0, BN)).to(tl.int64)
         column_mask = columns < n_dim
         accumulator = tl.zeros((BM, BN), dtype=tl.float32)
@@ -100,7 +108,9 @@ if triton is not None:
             reduction = (offset + tl.arange(0, BK)).to(tl.int64)
             reduction_mask = reduction < k_dim
             a = tl.load(
-                a_ptr + rows[:, None] * stride_am + reduction[None, :] * stride_ak,
+                a_ptr
+                + input_rows[:, None] * stride_am
+                + reduction[None, :] * stride_ak,
                 mask=row_mask[:, None] & reduction_mask[None, :],
                 other=0.0,
             )
@@ -135,6 +145,9 @@ if triton is not None:
         BJ: tl.constexpr,
         BK: tl.constexpr,
         FP32_PRECISION: tl.constexpr,
+        order=None,
+        TOP_K: tl.constexpr = 1,
+        ORDER_STRIDE: tl.constexpr = 1,
     ):
         """``output[e] = left.T @ right`` over expert ``e``'s rows."""
         expert = tl.program_id(0).to(tl.int64)
@@ -148,13 +161,21 @@ if triton is not None:
         for row in range(rows_start, rows_end, BK):
             reduction = row + tl.arange(0, BK).to(tl.int64)
             reduction_mask = reduction < rows_end
+            input_rows = reduction
+            if order is not None:
+                input_rows = (
+                    tl.load(order + reduction * ORDER_STRIDE, reduction_mask, other=0)
+                    // TOP_K
+                ).to(tl.int64)
             left = tl.load(
                 left_ptr + reduction[None, :] * stride_lm + inner[:, None] * stride_lk,
                 mask=reduction_mask[None, :] & inner_mask[:, None],
                 other=0.0,
             )
             right = tl.load(
-                right_ptr + reduction[:, None] * stride_rm + outer[None, :] * stride_rn,
+                right_ptr
+                + input_rows[:, None] * stride_rm
+                + outer[None, :] * stride_rn,
                 mask=reduction_mask[:, None] & outer_mask[None, :],
                 other=0.0,
             )
@@ -198,38 +219,28 @@ def _native_torch(x, weight, offsets, dgrad=False):
     return output
 
 
-def grouped_mm_forward(x, weight, offsets):
-    """Each expert's ``x @ weight[e].T`` over its rows, ``weight`` being
-    ``[experts, out, in]``."""
-    if triton is None or not x.is_cuda:
-        return _native_torch(x, weight, offsets)
-    out_dim, in_dim = weight.shape[1], weight.shape[2]
-    output = torch.empty((x.shape[0], out_dim), dtype=x.dtype, device=x.device)
-    bm, bn, bk, warps, stages = _tiles(
-        max(1, x.shape[0] // weight.shape[0]),
-        out_dim,
-        in_dim,
-        x.dtype,
-        x.device,
-    )
-    prefix = _tile_prefix(offsets, bm)
-    grid_0 = triton.cdiv(x.shape[0], bm) + weight.shape[0]
+def grouped_mm_out(x, rhs, offsets, output, prefix, tiles, *, order=None, top_k=1):
+    """Launch the grouped product with [expert, K, N] strides into an output view."""
+    bm, bn, bk, warps, stages = tiles
+    experts, in_dim, out_dim = rhs.shape
+    grid_0 = triton.cdiv(output.shape[0], bm) + experts
     _grouped_mm_kernel[(grid_0, triton.cdiv(out_dim, bn))](
         x,
-        weight,
+        rhs,
         output,
         offsets,
         prefix,
         out_dim,
         in_dim,
-        weight.shape[0],
+        experts,
         x.stride(0),
         x.stride(1),
-        weight.stride(0),
-        weight.stride(2),
-        weight.stride(1),
+        *rhs.stride(),
         output.stride(0),
         output.stride(1),
+        order=order,
+        TOP_K=top_k,
+        ORDER_STRIDE=1 if order is None else order.stride(0),
         BM=bm,
         BN=bn,
         BK=bk,
@@ -239,57 +250,42 @@ def grouped_mm_forward(x, weight, offsets):
             "ieee" if torch.get_float32_matmul_precision() == "highest" else "tf32"
         ),
     )
+
+
+def _grouped_mm(x, rhs, offsets, *, order=None, top_k=1):
+    rows = x.shape[0] if order is None else order.numel()
+    experts, reduction, width = rhs.shape
+    output = x.new_empty((rows, width))
+    tiles = _tiles(max(1, rows // experts), width, reduction, x.dtype, x.device)
+    prefix = _tile_prefix(offsets, tiles[0])
+    grouped_mm_out(x, rhs, offsets, output, prefix, tiles, order=order, top_k=top_k)
     return output
+
+
+def grouped_mm_forward(x, weight, offsets, *, order=None, top_k=1):
+    """Multiply by each expert's transposed [out, in] weight, optionally gathering tokens."""
+    if triton is None or not x.is_cuda:
+        if order is not None:
+            x = x.index_select(0, order // top_k)
+        return _native_torch(x, weight, offsets)
+    return _grouped_mm(x, weight.transpose(1, 2), offsets, order=order, top_k=top_k)
 
 
 def grouped_mm_dgrad(grad, weight, offsets):
-    """Each expert's ``grad @ weight[e]`` over its rows: the data gradient of
-    :func:`grouped_mm_forward`."""
+    """Multiply by each expert's [out, in] weight to compute input gradients."""
     if triton is None or not grad.is_cuda:
         return _native_torch(grad, weight, offsets, dgrad=True)
-    out_dim, in_dim = weight.shape[1], weight.shape[2]
-    output = torch.empty((grad.shape[0], in_dim), dtype=grad.dtype, device=grad.device)
-    bm, bn, bk, warps, stages = _tiles(
-        max(1, grad.shape[0] // weight.shape[0]),
-        in_dim,
-        out_dim,
-        grad.dtype,
-        grad.device,
-    )
-    prefix = _tile_prefix(offsets, bm)
-    grid_0 = triton.cdiv(grad.shape[0], bm) + weight.shape[0]
-    _grouped_mm_kernel[(grid_0, triton.cdiv(in_dim, bn))](
-        grad,
-        weight,
-        output,
-        offsets,
-        prefix,
-        in_dim,
-        out_dim,
-        weight.shape[0],
-        grad.stride(0),
-        grad.stride(1),
-        weight.stride(0),
-        weight.stride(1),
-        weight.stride(2),
-        output.stride(0),
-        output.stride(1),
-        BM=bm,
-        BN=bn,
-        BK=bk,
-        num_warps=warps,
-        num_stages=stages,
-        FP32_PRECISION=(
-            "ieee" if torch.get_float32_matmul_precision() == "highest" else "tf32"
-        ),
-    )
-    return output
+    return _grouped_mm(grad, weight, offsets)
 
 
-def grouped_mm_wgrad(x, grad, offsets, weight_shape, dtype=None):
+def grouped_mm_wgrad(
+    x, grad, offsets, weight_shape, dtype=None, *, order=None, top_k=1
+):
     """Each expert's ``grad.T @ x`` over its rows -- the ``[experts, out, in]``
     weight gradient of :func:`grouped_mm_forward` -- summed at fp32 and
-    returned at ``dtype``, ``x``'s when ``None``."""
+    returned at ``dtype``, ``x``'s when ``None``. The optional order maps
+    each gradient row to its input token row as in grouped_mm_forward.
+    """
     output = torch.empty(
         weight_shape, dtype=x.dtype if dtype is None else dtype, device=x.device
     )
@@ -297,7 +293,7 @@ def grouped_mm_wgrad(x, grad, offsets, weight_shape, dtype=None):
         bi, bj, bk, warps, stages = _tiles(
             weight_shape[1],
             weight_shape[2],
-            max(1, x.shape[0] // weight_shape[0]),
+            max(1, grad.shape[0] // weight_shape[0]),
             x.dtype,
             x.device,
         )
@@ -321,6 +317,9 @@ def grouped_mm_wgrad(x, grad, offsets, weight_shape, dtype=None):
             output.stride(0),
             output.stride(1),
             output.stride(2),
+            order=order,
+            TOP_K=top_k,
+            ORDER_STRIDE=1 if order is None else order.stride(0),
             BI=bi,
             BJ=bj,
             BK=bk,
@@ -331,6 +330,8 @@ def grouped_mm_wgrad(x, grad, offsets, weight_shape, dtype=None):
             ),
         )
         return output
+    if order is not None:
+        x = x.index_select(0, order // top_k)
     row_experts = torch.searchsorted(
         offsets[1:].contiguous(),
         torch.arange(x.shape[0], device=x.device, dtype=offsets.dtype),

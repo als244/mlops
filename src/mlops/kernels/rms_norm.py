@@ -7,7 +7,7 @@ import torch
 try:
     import triton
     import triton.language as tl
-except Exception:  # pragma: no cover - exercised in environments without Triton
+except Exception:  # noqa: BLE001 - preserve the CPU path when the optional Triton import fails
     triton = None
     tl = None
 
@@ -17,6 +17,39 @@ _ROWS_PER_PROGRAM = 64
 
 
 if triton is not None:
+
+    @triton.jit
+    def _rms_fp32_row(
+        X,
+        W,
+        O,
+        T,
+        SX: tl.constexpr,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BR: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+        lane = tl.arange(0, 128)
+        base = X + row[:, None] * SX
+        square = tl.full((BR, 128), 0, tl.float32)
+        for start in tl.static_range(0, D, 128):
+            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0)
+            square += x * x
+        # ATen's 2304-column row mean combines four accumulators per lane
+        # from left to right before reducing the 32 lanes. The sum order can
+        # change a downstream NVFP4 four-over-six scale decision.
+        even, odd = tl.split(tl.reshape(square, (BR, 32, 2, 2)))
+        a, c = tl.split(even)
+        b, d = tl.split(odd)
+        mean = tl.sum(((a + b) + c) + d, 1) * (1.0 / D)
+        inv = tl.rsqrt(mean + EPS)
+        for start in tl.static_range(0, D, 128):
+            x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0)
+            y = x * inv[:, None]
+            if W is not None:
+                y *= tl.load(W + start + lane).to(tl.float32)[None, :]
+            tl.store(O + row[:, None] * D + start + lane[None, :], y, row[:, None] < T)
 
     @triton.jit
     def _forward_kernel(
@@ -173,6 +206,40 @@ if triton is not None:
                     previous + contribution,
                     mask=offset + columns < width,
                 )
+
+
+def can_use_fp32_row(x):
+    return (
+        triton is not None
+        and x.is_cuda
+        and x.dtype == torch.float32
+        and x.ndim in (2, 3)
+        and x.shape[-1] == 2304
+        and x.stride(-1) == 1
+        and x.stride(-2) >= 2304
+        and x.stride(-2) % 4 == 0
+        and (x.ndim == 2 or x.shape[0] == 1 or x.stride(0) == x.shape[1] * x.stride(1))
+        and x.numel() >= 4096 * 2304
+        and torch.cuda.get_device_capability(x.device) == (12, 0)
+    )
+
+
+def fp32_row(x, weight, eps, dtype):
+    rows, width = x.numel() // x.shape[-1], x.shape[-1]
+    out = torch.empty(x.shape, device=x.device, dtype=dtype)
+    _rms_fp32_row[(triton.cdiv(rows, 4),)](
+        x,
+        weight,
+        out,
+        rows,
+        x.stride(-2),
+        width,
+        eps,
+        4,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return out
 
 
 def _can_use_triton(*tensors: torch.Tensor) -> bool:

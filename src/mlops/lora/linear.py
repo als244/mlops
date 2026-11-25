@@ -6,8 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..head_objective import head_objective
-from ..lora_head import lora_head_loss
+from ..modules import _LanguageHeadOperations
 
 
 class LoRALinear(nn.Module):
@@ -45,46 +44,23 @@ class LoRALinear(nn.Module):
         self._base_reset(self)
         self.reset_lora_parameters()
 
-    def forward(self, inputs):
+    def _adapter_update(self, inputs):
         inner = F.linear(inputs, self.lora_a.to(inputs.dtype))
         update = F.linear(inner, self.lora_b.to(inputs.dtype))
         # Avoid a full-size identity copy in the adapter's compiled backward.
         if self.lora_config.scale != 1.0:
             update = self.lora_config.scale * update
+        return update
+
+    def forward(self, inputs):
+        update = self._adapter_update(inputs)
         return F.linear(inputs, self.weight, self.bias) + update
 
 
-class LoRAHead(LoRALinear):
-    """Logits and bounded loss use the same low-rank update."""
+class LoRAHead(_LanguageHeadOperations, LoRALinear):
+    """Preserve the base head's projection, softcap and bounded training path."""
 
-    def loss(
-        self, hidden, targets, *, chunk_size=None, valid_rows=None, reduction="mean"
-    ):
-        return lora_head_loss(
-            hidden,
-            self.weight,
-            self.lora_a,
-            self.lora_b,
-            targets,
-            scale=self.lora_config.scale,
-            chunk_size=chunk_size,
-            valid_rows=valid_rows,
-            reduction=reduction,
-        )
-
-    def objective(
-        self, hidden, targets, *, objective, inputs=(), controls=(), chunk_size=None
-    ):
-        """The same chunked objective, including trainable low-rank factors."""
-        return head_objective(
-            hidden,
-            self.weight,
-            targets,
-            objective=objective,
-            inputs=inputs,
-            controls=controls,
-            lora_a=self.lora_a,
-            lora_b=self.lora_b,
-            scale=self.lora_config.scale,
-            chunk_size=chunk_size,
-        )
+    def __init__(self, base, config):
+        super().__init__(base, config)
+        self.fp32_projection = getattr(base, "fp32_projection", False)
+        self.logit_softcap = getattr(base, "logit_softcap", None)

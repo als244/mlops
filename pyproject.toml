@@ -70,6 +70,7 @@ include = ["mlops*"]
 
 [tool.setuptools.package-data]
 "mlops.kernels.kda" = ["provenance.json", "*LICENSE"]
+"mlops.kernels.microscaling" = ["provenance.json", "*LICENSE"]
 "mlops.kernels.sparse_mla" = ["provenance.json", "*LICENSE"]
 
 [tool.pytest.ini_options]

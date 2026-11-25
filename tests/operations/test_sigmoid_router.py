@@ -50,3 +50,28 @@ def test_router_matches_official(groups, selected_groups, normalize):
 
 
 pytestmark = pytest.mark.gpu
+
+
+def test_stable_normalized_router_uses_tie_order_and_unbiased_weight_gradients():
+    logits = torch.tensor(
+        [[-81.0, -82.0, -83.0, -84.0], [1.0, 1.0, 0.0, 2.0]],
+        device="cuda",
+        requires_grad=True,
+    )
+    bias = torch.tensor([2.0, 2.0, 0.0, -2.0], device="cuda", requires_grad=True)
+
+    def route(x, b):
+        return sigmoid_topk(x, b, 2, scale=1.75, stable_ties=True)
+
+    ids, weights = torch.compile(route, backend="aot_eager", dynamic=True)(logits, bias)
+    expected_ids = torch.tensor([[0, 1], [0, 1]], device="cuda")
+    torch.testing.assert_close(ids, expected_ids)
+    selected = logits.gather(1, expected_ids)
+    scores = selected.double().sigmoid()
+    expected = (1.75 * scores / scores.sum(-1, keepdim=True)).float()
+    torch.testing.assert_close(weights, expected)
+    grad = torch.tensor([[0.3, -0.2], [1.0, -0.7]], device="cuda")
+    dx, db = torch.autograd.grad(weights, (logits, bias), grad, allow_unused=True)
+    (reference_dx,) = torch.autograd.grad(expected, logits, grad)
+    torch.testing.assert_close(dx, reference_dx)
+    assert db is None

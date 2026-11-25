@@ -9,9 +9,13 @@ import pytest
 import torch
 
 import mlops
+from mlops import groupwise_experts, inkling_activation, routing
+from mlops.attention_residual import attention_residual
+from mlops.l2_norm import l2_clip_scale
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import routing as lora_routing
 from mlops.preparation.packed_sequence import _prepare_op
+from mlops.providers.builtin import microscaled_experts
 from mlops.providers.builtin.adamw import (
     _functional_op,
     _in_place_op,
@@ -20,6 +24,7 @@ from mlops.providers.builtin.adamw import (
     _master_out_op,
     _out_op,
 )
+from mlops.relative_attention import relative_gqa_fused, relative_gqa_query_blocks
 
 # Import the defining modules without reaching through their public function
 # aliases. The model-facing package intentionally exports only semantic calls.
@@ -74,6 +79,22 @@ mhc_tilekernels = importlib.import_module(
 mhc_deepgemm = importlib.import_module("mlops.providers.deepgemm.hyper_connection")
 
 FORWARD_OPERATORS = {
+    "packed_residual_conv": inkling_activation.packed_residual_conv,
+    "relative_gqa_fused": relative_gqa_fused,
+    "sigmoid_gated_value": inkling_activation.sigmoid_gated_value,
+    "residual_tap_mix": inkling_activation.residual_tap_mix,
+    "routed_softcapped_swiglu": inkling_activation.routed_softcapped_swiglu,
+    "relative_gqa_query_blocks": relative_gqa_query_blocks,
+    "l2_clip_scale": l2_clip_scale,
+    "attention_residual": attention_residual,
+    "rms_normalize_fp32": rms_norm.rms_normalize_fp32,
+    "rms_gain_cast": rms_norm._gain_cast,
+    "stable_normalized_sigmoid_topk": routing._stable_normalized,
+    "groupwise_expert_linear": groupwise_experts._product,
+    "microscaled_expert_linear": groupwise_experts._native,
+    "routed_microscaled_expert_linear": microscaled_experts._routed,
+    "routed_microscaled_lora_up": microscaled_experts._lora_up,
+    "block_scaled_mxfp8_expert_linear": microscaled_experts._scaled,
     "kimi_delta_attention_cula_sm90_fwd": cula_kda._forward,
     "kimi_delta_attention_cula_sm90_native_fwd": cula_kda_native._forward,
     "pooled_topk_cudnn_sm90": cudnn_indexer._select,
@@ -127,6 +148,11 @@ FORWARD_OPERATORS = {
 }
 
 BACKWARD_OPERATORS = {
+    "packed_residual_conv_dx",
+    "attention_residual_backward",
+    "relative_gqa_fused_backward",
+    "relative_gqa_query_blocks_backward",
+    "microscaled_expert_dgrad",
     "kimi_delta_attention_cula_sm90_bwd",
     "kimi_delta_attention_cula_sm90_native_bwd",
     "mhc_post_four_input_grads",
@@ -577,6 +603,55 @@ def _router_logits_args():
     return _parameter(8, 32), _parameter(4, 32, dtype=torch.float32)
 
 
+def _mx_expert_args(mode):
+    x = _parameter(8, 64)
+    payload = torch.randn(2, 64, 64, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.full((2, 64, 2), 122, dtype=torch.uint8, device="cuda")
+    ends = torch.tensor([0, 3, 8], dtype=torch.int32, device="cuda")
+    if mode == "portable":
+        return x, payload, scales, ends, None, False
+    if mode == "dgrad":
+        return x.detach(), payload, scales, ends, None, torch.tensor(17, device="cuda")
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("native MXFP8 product requires hardware E4M3 conversion")
+    if mode == "block_scaled" and torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("native MXFP8 MMA is registered for SM120")
+    if mode in ("routed", "lora"):
+        order = torch.tensor([0, 3, 6, 1, 2, 4, 5, 7], device="cuda", dtype=torch.int32)
+        slots = order.argsort().int().reshape(4, 2)
+        if mode == "lora":
+            a = torch.ones(2, 2, 64, device="cuda", dtype=torch.bfloat16)
+            return (
+                x[:4].detach(),
+                payload,
+                scales,
+                ends,
+                None,
+                None,
+                order,
+                slots,
+                a,
+                None,
+                False,
+                False,
+                False,
+            )
+        return (
+            x[:4].detach(),
+            payload,
+            scales,
+            ends,
+            None,
+            None,
+            order,
+            slots,
+            True,
+            False,
+        )
+    # DGRAD draws random values. The fixed-seed case checks its own dispatcher contract.
+    return x.detach(), payload, scales, ends, None, None
+
+
 def _sonicmoe_metadata_args():
     _sonicmoe_lora_skip()
     route_ids = torch.tensor(
@@ -637,6 +712,136 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    (
+        "packed_residual_conv",
+        inkling_activation.packed_residual_conv,
+        lambda: (
+            _parameter(2, 7, 16),
+            _parameter(16, 1, 4),
+            torch.arange(7, device="cuda")[None],
+        ),
+    ),
+    (
+        "relative_gqa_fused",
+        relative_gqa_fused,
+        lambda: (
+            _parameter(1, 4, 19, 16),
+            _parameter(1, 2, 19, 16),
+            _parameter(1, 2, 19, 16),
+            _parameter(1, 4, 19, 4),
+            _parameter(1, 4, 19, 1),
+            torch.arange(19, device="cuda")[None],
+            5,
+        ),
+    ),
+    (
+        "residual_tap_mix",
+        inkling_activation.residual_tap_mix,
+        lambda: (
+            _parameter(2, 7, 8, 3, dtype=torch.float32),
+            _parameter(8, 3, dtype=torch.float32),
+            _parameter(2, 7, 8, dtype=torch.float32),
+            2.0,
+            True,
+        ),
+    ),
+    (
+        "routed_softcapped_swiglu",
+        inkling_activation.routed_softcapped_swiglu,
+        lambda: (_parameter(35, 16), _parameter(35, 1, dtype=torch.float32), 4.0, 25.0),
+    ),
+    (
+        "sigmoid_gated_value",
+        inkling_activation.sigmoid_gated_value,
+        lambda: (_parameter(2, 7, 16), _parameter(2, 7, 16)),
+    ),
+    (
+        "relative_gqa_query_blocks",
+        relative_gqa_query_blocks,
+        lambda: (
+            _parameter(1, 4, 9, 16),
+            _parameter(1, 2, 9, 16),
+            _parameter(1, 2, 9, 16),
+            _parameter(1, 4, 9, 4),
+            _parameter(1, 4, 9, 1),
+            torch.arange(9, device="cuda").unsqueeze(0),
+            5,
+            3,
+        ),
+    ),
+    (
+        "attention_residual",
+        attention_residual,
+        lambda: (
+            _parameter(2, 3, 32, dtype=torch.float32),
+            _parameter(4, 32, dtype=torch.float32),
+            1e-6,
+        ),
+    ),
+    (
+        "l2_clip_scale",
+        l2_clip_scale,
+        lambda: (_parameter(3, 32), 2.0, 1e-6),
+    ),
+    (
+        "rms_normalize_fp32",
+        rms_norm.rms_normalize_fp32,
+        lambda: (_parameter(3, 32), 1e-6),
+    ),
+    (
+        "rms_gain_cast",
+        rms_norm._gain_cast,
+        lambda: (
+            _parameter(3, 32, dtype=torch.float32),
+            _parameter(32),
+            1e-6,
+            torch.bfloat16,
+        ),
+    ),
+    (
+        "stable_normalized_sigmoid_topk",
+        routing._stable_normalized,
+        lambda: (
+            # Opcheck sums all differentiable outputs into the first (integer ID) tensor.
+            # The router test exercises dynamic AOT backward through its weights directly.
+            torch.randn(7, 8, device="cuda"),
+            torch.zeros(8, device="cuda"),
+            3,
+            1,
+            1,
+            1.75,
+        ),
+    ),
+    (
+        "groupwise_expert_fp8",
+        groupwise_experts._product,
+        partial(_mx_expert_args, "portable"),
+    ),
+    (
+        "microscaled_expert_fp8",
+        groupwise_experts._native,
+        partial(_mx_expert_args, "native"),
+    ),
+    (
+        "routed_microscaled_expert_fp8",
+        microscaled_experts._routed,
+        partial(_mx_expert_args, "routed"),
+    ),
+    (
+        "routed_microscaled_lora_up_fp8",
+        microscaled_experts._lora_up,
+        partial(_mx_expert_args, "lora"),
+    ),
+    (
+        "block_scaled_mxfp8_expert_linear",
+        microscaled_experts._scaled,
+        partial(_mx_expert_args, "block_scaled"),
+    ),
+    (
+        "microscaled_dgrad_fp8",
+        groupwise_experts._mx_dgrad,
+        partial(_mx_expert_args, "dgrad"),
+    ),
     ("cross_entropy", cross_entropy._forward_op, _cross_entropy_args),
     ("embedding", embedding._forward_op, _embedding_args),
     ("rms_norm_builtin", rms_norm_builtin._forward_op, _builtin_rms_norm_args),

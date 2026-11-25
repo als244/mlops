@@ -9,7 +9,7 @@ from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
 from ...kernels.cross_entropy import cross_entropy_fwd_bwd
-from ...kernels.head import default_head_chunk_size
+from ...kernels.head import default_head_chunk_size, loss_normalizer
 from ...kernels.matmul import add_product_
 
 
@@ -62,16 +62,7 @@ def _policy(hidden, head_weight, chunk_size, valid_rows, reduction):
     )
     if chunk <= 0:
         raise ValueError(f"chunk_size must be positive; got {chunk}")
-    if reduction not in ("mean", "sum"):
-        raise ValueError(f"reduction must be 'mean' or 'sum'; got {reduction!r}")
-    if reduction == "sum":
-        if valid_rows is not None:
-            raise ValueError("valid_rows names the mean's denominator; a sum has none")
-        return chunk, 1
-    normalizer = rows if valid_rows is None else int(valid_rows)
-    if not 0 < normalizer <= rows:
-        raise ValueError(f"valid_rows must be in [1, {rows}]; got {normalizer}")
-    return chunk, normalizer
+    return chunk, loss_normalizer(rows, valid_rows, reduction)
 
 
 def forward(
@@ -209,13 +200,26 @@ def _forward_fake(
 
 
 @flop_formula(_forward_op)
-def _forward_flops(hidden, head_weight, targets, chunk_size, normalizer,
-                   weight_grad_dtype, need_hidden_grad=True, need_head_grad=True,
-                   out_val=None, **_kwargs):
+def _forward_flops(
+    hidden,
+    head_weight,
+    targets,
+    chunk_size,
+    normalizer,
+    weight_grad_dtype,
+    need_hidden_grad=True,
+    need_head_grad=True,
+    out_val=None,
+    **_kwargs,
+):
     del out_val
     return logical.head_loss(
-        hidden, head_weight, targets, entrypoint="forward",
-        need_hidden_grad=need_hidden_grad, need_head_grad=need_head_grad
+        hidden,
+        head_weight,
+        targets,
+        entrypoint="forward",
+        need_hidden_grad=need_hidden_grad,
+        need_head_grad=need_head_grad,
     ).logical_flops
 
 

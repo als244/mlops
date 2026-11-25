@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+import math
+
 from .dispatch import resolve_implementation
+
+
+def validate_projection(fp32_projection, logit_softcap):
+    if type(fp32_projection) is not bool:
+        raise ValueError("fp32_projection must be a boolean")
+    if logit_softcap is not None and (
+        type(logit_softcap) not in (int, float)
+        or not math.isfinite(logit_softcap)
+        or logit_softcap <= 0
+    ):
+        raise ValueError("logit_softcap must be finite and positive")
 
 
 def head_objective(
@@ -17,6 +30,8 @@ def head_objective(
     lora_b=None,
     scale=1.0,
     chunk_size=None,
+    fp32_projection=False,
+    logit_softcap=None,
 ):
     """Return ``(loss, detached_target_logprobs)`` with bounded logits.
 
@@ -37,10 +52,16 @@ def head_objective(
     Backward only scales saved gradients. The ordinary PyTorch provider ignores
     the supplied derivative and differentiates the loss, providing an oracle.
 
+    With `fp32_projection=True` the base projection writes FP32 logits using
+    the activation's operands, as in `routing_logits`. A positive
+    `logit_softcap` applies `cap * tanh(logits / cap)` in FP32 before
+    normalization and includes its derivative in the saved gradients.
+
     For a custom function, the owner of a compiled artifact must pin its source
     and declare its allocation behavior, just as for its other custom operators.
     Cross-row statistics belong outside this operation.
     """
+    validate_projection(fp32_projection, logit_softcap)
     implementation = resolve_implementation(
         "head_objective",
         hidden,
@@ -54,6 +75,8 @@ def head_objective(
         lora_b=lora_b,
         scale=scale,
         chunk_size=chunk_size,
+        fp32_projection=fp32_projection,
+        logit_softcap=logit_softcap,
     )
     return implementation.apply(
         hidden,
@@ -66,6 +89,8 @@ def head_objective(
         lora_b=lora_b,
         scale=scale,
         chunk_size=chunk_size,
+        fp32_projection=fp32_projection,
+        logit_softcap=logit_softcap,
     )
 
 

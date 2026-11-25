@@ -36,7 +36,10 @@ def _fake(x, weight, offsets, grad_dtype, need_x, need_weight):
 @torch.library.custom_op(
     "mlops::lora_grouped_linear_bwd",
     mutates_args=(),
-    schema="(Tensor grad, Tensor? x, Tensor? weight, Tensor offsets, SymInt[] weight_shape, ScalarType? grad_dtype) -> (Tensor?, Tensor?)",
+    schema=(
+        "(Tensor grad, Tensor? x, Tensor? weight, Tensor offsets, SymInt[] weight_shape, "
+        "ScalarType? grad_dtype, Tensor? order=None, SymInt top_k=1) -> (Tensor?, Tensor?)"
+    ),
 )
 def _backward(
     grad: torch.Tensor,
@@ -45,18 +48,24 @@ def _backward(
     offsets: torch.Tensor,
     weight_shape: list[int],
     grad_dtype: torch.dtype | None,
+    order: torch.Tensor | None = None,
+    top_k: int = 1,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     dx = None if weight is None else grouped_mm_dgrad(grad, weight, offsets)
     dw = (
         None
         if x is None
-        else grouped_mm_wgrad(x, grad, offsets, tuple(weight_shape), grad_dtype)
+        else grouped_mm_wgrad(
+            x, grad, offsets, tuple(weight_shape), grad_dtype, order=order, top_k=top_k
+        )
     )
     return dx, dw
 
 
 @_backward.register_fake
-def _backward_fake(grad, x, weight, offsets, weight_shape, grad_dtype):
+def _backward_fake(
+    grad, x, weight, offsets, weight_shape, grad_dtype, order=None, top_k=1
+):
     return (
         None if weight is None else grad.new_empty((grad.shape[0], weight.shape[2])),
         None
@@ -89,7 +98,17 @@ def _forward_flops(x, weight, *_rest, out_val=None):
 
 
 @flop_formula(_backward)
-def _backward_flops(grad, x, weight, offsets, weight_shape, grad_dtype, out_val=None):
+def _backward_flops(
+    grad,
+    x,
+    weight,
+    offsets,
+    weight_shape,
+    grad_dtype,
+    order=None,
+    top_k=1,
+    out_val=None,
+):
     return (
         2
         * grad.shape[0]

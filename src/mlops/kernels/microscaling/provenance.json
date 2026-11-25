@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/vllm-project/vllm",
+  "commit": "6dac81bcde1cdfd52f607e54e42ca52d57855c92",
+  "imports": {
+    "nvfp4.py": {
+      "path": "vllm/models/inkling2/nvidia/ops/nvfp4.py",
+      "source_sha256": "7830385a15c4b57f12aaf4b84103724de0b4a0ba3cf3bafef16bb1e42c9151bd",
+      "functions": [
+        "_e2m1",
+        "_pack_roundtrip",
+        "_block_error",
+        "_block_scales",
+        "_quantize_block"
+      ]
+    },
+    "mxfp8.py": {
+      "path": "vllm/models/inkling2/nvidia/ops/mxfp8.py",
+      "source_sha256": "58431169170558babc59b193eecfa94ddc57d4bfd89d02c5fab20698decc7799",
+      "functions": [
+        "_mxfp8_block"
+      ]
+    }
+  },
+  "changes": "Use Triton directly and pass the hardware E2M1 capability at launch."
+}

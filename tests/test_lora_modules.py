@@ -71,9 +71,9 @@ def test_grouped_projection_skips_frozen_weight_work(need_x, need_weight, monkey
     calls = []
     real = module.grouped_mm_wgrad
 
-    def wgrad(*args):
+    def wgrad(*args, **kwargs):
         calls.append(args[3])
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(module, "grouped_mm_wgrad", wgrad)
     y = grouped_linear(x, w, offsets)

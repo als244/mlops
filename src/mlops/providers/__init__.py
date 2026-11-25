@@ -55,6 +55,7 @@ _CATALOG = (
     "mlops.providers.builtin.dsa",
     "mlops.providers.native_torch.dsa",
     "mlops.providers.builtin.moe_composed",
+    "mlops.providers.builtin.microscaled_experts",
     "mlops.providers.builtin.moe",
     "mlops.providers.native_torch.moe",
     "mlops.providers.sonicmoe.moe_composed",
