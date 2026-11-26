@@ -9,8 +9,8 @@ from mlops.groupwise_experts import grouped_linear
 def test_checkpoint_provider_selects_by_device_and_format(monkeypatch):
     from types import SimpleNamespace
 
-    from mlops import groupwise_experts
     from mlops.dispatch import explain_implementation, use_implementation
+    from mlops.providers.builtin import groupwise_experts
 
     monkeypatch.setattr(groupwise_experts, "_TRITON_AVAILABLE", True)
     activation = SimpleNamespace(is_cuda=True, device=torch.device("cuda"))
@@ -292,9 +292,9 @@ def test_checkpoint_dispatch_matches_separate_gather_with_and_without_expert_lor
     reason="the checkpoint DGRAD recipe requires hardware E4M3 conversion",
 )
 def test_large_ragged_expert_dgrad_reuses_the_same_stochastic_draw(fp4, monkeypatch):
-    from mlops.groupwise_experts import _mx_dgrad
     from mlops.kernels import groupwise_experts
     from mlops.kernels.groupwise_experts import grouped_product
+    from mlops.providers.builtin.groupwise_experts import _mx_dgrad
 
     torch.manual_seed(174)
     e, k, n, rows = 4, 96, 160, 305

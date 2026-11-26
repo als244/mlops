@@ -6,7 +6,9 @@ from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
 from ...dispatch.logical_costs import expert_projection_flops
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
-from ...groupwise_experts import (
+from ...lora.grouped import grouped_linear
+from ...lora.routing import dispatch_rows
+from .groupwise_experts import (
     _input_gradient,
     _native,
     _native_backward,
@@ -15,8 +17,6 @@ from ...groupwise_experts import (
     _native_setup,
     checkpoint_cuda_available,
 )
-from ...lora.grouped import grouped_linear
-from ...lora.routing import dispatch_rows
 
 
 @torch.library.custom_op("mlops::routed_microscaled_expert_linear", mutates_args=())

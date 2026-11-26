@@ -9,20 +9,21 @@ import pytest
 import torch
 
 import mlops
-from mlops import (
-    dynamic_residual_conv,
-    groupwise_experts,
-    inkling_activation,
-    message_gate,
-    routing,
-)
 from mlops.attention_residual import attention_residual, attention_residual_streams
-from mlops.l2_norm import _clip_vector_norm, l2_clip_scale
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import routing as lora_routing
 from mlops.preparation.packed_sequence import _prepare_op
 from mlops.projected_relative_attention import projected_relative_gqa
-from mlops.providers.builtin import microscaled_experts
+from mlops.providers.builtin import (
+    dynamic_residual_conv,
+    groupwise_experts,
+    inkling_activation,
+    message_gate,
+    microscaled_experts,
+)
+from mlops.providers.builtin import (
+    sigmoid_routing as routing,
+)
 from mlops.providers.builtin.adamw import (
     _functional_op,
     _in_place_op,
@@ -31,6 +32,7 @@ from mlops.providers.builtin.adamw import (
     _master_out_op,
     _out_op,
 )
+from mlops.providers.builtin.l2_clip import _clip_vector_norm, l2_clip_scale
 from mlops.relative_attention import relative_gqa_fused, relative_gqa_query_blocks
 
 # Import the defining modules without reaching through their public function
@@ -51,7 +53,7 @@ layer_norm = importlib.import_module("mlops.providers.builtin.layer_norm")
 moe = importlib.import_module("mlops.providers.builtin.moe")
 moe_composed = importlib.import_module("mlops.providers.builtin.moe_composed")
 partial_rope = importlib.import_module("mlops.providers.builtin.partial_rope")
-rms_norm = importlib.import_module("mlops.rms_norm")
+rms_norm = importlib.import_module("mlops.providers.builtin.rms_transforms")
 rms_norm_builtin = importlib.import_module("mlops.providers.builtin.rms_norm")
 sonicmoe_moe = importlib.import_module("mlops.providers.sonicmoe.moe")
 sonicmoe_moe_composed = importlib.import_module("mlops.providers.sonicmoe.moe_composed")
