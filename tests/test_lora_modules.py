@@ -179,3 +179,81 @@ def test_grouped_cuda_projections_and_gradients(dtype, shape):
         tuple(grad.to(dtype) for grad in expected),
         **tolerance,
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_accumulating_grouped_wgrad_preserves_each_rounding_and_live_dx(
+    device, dtype, indexed
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from torch.utils.flop_counter import FlopCounterMode
+
+    from mlops.lora.grouped import _accumulate, _backward
+
+    torch.manual_seed(862)
+    experts, out_width, in_width, rows = 4, 19, 13, 34
+    top_k = 2 if indexed else 1
+    x = torch.randn(in_width, rows // top_k, device=device, dtype=torch.bfloat16).T
+    w = torch.randn(experts, out_width, in_width, device=device, dtype=x.dtype)
+    offsets = torch.tensor([0, 1, 1, 26, rows], device=device, dtype=torch.int32)
+    order = torch.randperm(rows, dtype=torch.int32, device=device) if indexed else None
+    running = torch.randn(
+        experts, in_width, out_width, dtype=dtype, device=device
+    ).transpose(1, 2)
+    expected = running.clone()
+    original_empty_expert = running[1].clone()
+    for step in range(4):
+        grad = torch.randn(out_width, rows, dtype=x.dtype, device=device).T
+        args = (
+            grad,
+            x,
+            w if step % 2 else None,
+            offsets,
+            list(w.shape),
+            dtype,
+            order,
+            top_k,
+        )
+        dx, dw = _backward(*args)
+        expected.add_(dw)
+        with FlopCounterMode(display=False) as counter:
+            actual_dx, consumed = _accumulate(*args, [running], [1], 1)
+        assert consumed.numel() == 0
+        assert actual_dx.numel() == 0 if dx is None else torch.equal(actual_dx, dx)
+        assert torch.equal(running, expected)
+        assert (
+            counter.get_total_flops()
+            == 2 * rows * in_width * out_width * (1 + (dx is not None))
+            + running.numel()
+        )
+    assert torch.equal(running[1], original_empty_expert)
+
+
+def test_grouped_wgrad_rejects_read_write_aliases_and_overlapping_destinations():
+    from mlops.lora.grouped import _accumulate
+
+    x = torch.ones(3, 8)
+    w = torch.full((2, 4, 8), 7.0)
+    args = (
+        torch.ones(3, 4),
+        x,
+        w,
+        torch.tensor([0, 2, 3]),
+        list(w.shape),
+        w.dtype,
+        None,
+        1,
+    )
+    for dest, reason in [
+        (w, "aliases"),
+        (w[:, :1].expand_as(w), "geometry"),
+        (w.double(), "geometry"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            _accumulate(*args, [dest], [1], 1)
+    with pytest.raises(ValueError, match="index 1"):
+        _accumulate(*args, [w.clone()], [0], 1)
+    assert torch.equal(w, torch.full_like(w, 7.0))

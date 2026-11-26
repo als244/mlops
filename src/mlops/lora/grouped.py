@@ -76,6 +76,130 @@ def _backward_fake(
     )
 
 
+def _weight_destination(
+    grad,
+    x,
+    weight,
+    offsets,
+    shape,
+    dtype,
+    order,
+    destinations,
+    output_indices,
+    contract_version,
+):
+    if (
+        contract_version != 1
+        or output_indices != [1]
+        or len(destinations) != 1
+        or x is None
+    ):
+        raise ValueError(
+            "grouped weight accumulation requires one live weight gradient at index 1"
+        )
+    target = destinations[0]
+    if (
+        tuple(target.shape) != tuple(shape)
+        or target.dtype != (dtype or x.dtype)
+        or target.device != x.device
+        or torch._debug_has_internal_overlap(target) != 0
+    ):
+        raise ValueError(
+            "grouped weight gradient destination has incompatible geometry"
+        )
+    if any(
+        torch._C._overlaps(target, source)
+        for source in (grad, x, weight, offsets, order)
+        if source is not None
+    ):
+        raise ValueError("grouped weight gradient destination aliases a producer input")
+    return target
+
+
+@torch.library.custom_op(
+    "mlops::lora_grouped_linear_bwd_accumulate",
+    mutates_args=("destinations",),
+    schema=(
+        "(Tensor grad, Tensor? x, Tensor? weight, Tensor offsets, SymInt[] weight_shape, "
+        "ScalarType? grad_dtype, Tensor? order, SymInt top_k, Tensor(a!)[] destinations, "
+        "int[] output_indices, int contract_version) -> (Tensor, Tensor)"
+    ),
+)
+def _accumulate(
+    grad,
+    x,
+    weight,
+    offsets,
+    weight_shape,
+    grad_dtype,
+    order,
+    top_k,
+    destinations,
+    output_indices,
+    contract_version,
+):
+    target = _weight_destination(
+        grad,
+        x,
+        weight,
+        offsets,
+        weight_shape,
+        grad_dtype,
+        order,
+        destinations,
+        output_indices,
+        contract_version,
+    )
+    dx = (
+        grad.new_empty(0) if weight is None else grouped_mm_dgrad(grad, weight, offsets)
+    )
+    grouped_mm_wgrad(
+        x,
+        grad,
+        offsets,
+        tuple(weight_shape),
+        grad_dtype,
+        order=order,
+        top_k=top_k,
+        destination=target,
+    )
+    return dx, grad.new_empty(0)
+
+
+@_accumulate.register_fake
+def _accumulate_fake(
+    grad,
+    x,
+    weight,
+    offsets,
+    weight_shape,
+    grad_dtype,
+    order,
+    top_k,
+    destinations,
+    output_indices,
+    contract_version,
+):
+    _weight_destination(
+        grad,
+        x,
+        weight,
+        offsets,
+        weight_shape,
+        grad_dtype,
+        order,
+        destinations,
+        output_indices,
+        contract_version,
+    )
+    dx = (
+        grad.new_empty(0)
+        if weight is None
+        else grad.new_empty((grad.shape[0], weight.shape[2]))
+    )
+    return dx, grad.new_empty(0)
+
+
 def _context(ctx, inputs, output):
     x, weight, offsets, grad_dtype, need_x, need_weight = inputs
     ctx.save_for_backward(
@@ -115,6 +239,29 @@ def _backward_flops(
         * weight_shape[1]
         * weight_shape[2]
         * ((x is not None) + (weight is not None))
+    )
+
+
+@flop_formula(_accumulate)
+def _accumulate_flops(
+    grad,
+    x,
+    weight,
+    offsets,
+    weight_shape,
+    grad_dtype,
+    order,
+    top_k,
+    destinations,
+    output_indices,
+    contract_version,
+    out_val=None,
+):
+    return (
+        _backward_flops(
+            grad, x, weight, offsets, weight_shape, grad_dtype, order, top_k
+        )
+        + destinations[0].numel()
     )
 
 

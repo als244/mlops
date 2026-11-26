@@ -1844,6 +1844,8 @@ Both native calls select through the `microscaled_expert_linear` registry. The S
 
 The routed softcapped SwiGLU backward processes one expert assignment per row. It shares capped gate, sigmoid and up values between the interleaved input gradients and the router-weight reduction. Contiguous CUDA inputs with up to 4,096 expert features use the Triton kernel.
 
+The grouped LoRA backward can accumulate a weight gradient into a caller-owned buffer. The GEMM rounds each new contribution to the gradient dtype before adding the prior value. The caller supplies exclusive, nonoverlapping storage and determines the order of recurrent and microbatch contributions. The input gradient uses the ordinary grouped product.
+
 The native backward rounds each cotangent row in groups of 32 and stochastically requantizes the transposed weight to MXFP8. Capture records the random draw so the worker can checkpoint and replay it. With at least 64 assigned rows per expert on average, CUDA prepares the stochastic transpose once per call. A BF16 cotangent on SM120 with reduction width divisible by 32 uses a grouped GEMM that reads the E4M3 codes and E8M0 scales directly. Other supported shapes and devices use the decoded bank. The two matrix instructions can round the dot products differently with identical operands and random draws.
 
 Both implementations hold at most 16,384 rounded cotangent rows and write each result to its final position. Smaller batches round weights inside the row-tiled product. The CPU implementation provides a format reference for small inputs. [Kernel provenance](../src/mlops/kernels/microscaling/provenance.json)

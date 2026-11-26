@@ -225,6 +225,7 @@ BACKWARD_OPERATORS = {
 AUXILIARY_OPERATORS = {
     # These backward variants mutate explicit gradient destinations. Their
     # schemas and AOT functionalization are checked by the destination tests.
+    "lora_grouped_linear_bwd_accumulate": lora_grouped._accumulate,
     "lora_sonicmoe_up_bwd_accumulate": sonicmoe_lora_destinations.accumulate_up,
     "lora_sonicmoe_down_bwd_accumulate": sonicmoe_lora_destinations.accumulate_down,
     "lora_assignment_layout": lora_routing.layout,

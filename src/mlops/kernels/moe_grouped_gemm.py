@@ -148,6 +148,7 @@ if triton is not None:
         order=None,
         TOP_K: tl.constexpr = 1,
         ORDER_STRIDE: tl.constexpr = 1,
+        ACCUMULATE: tl.constexpr = False,
     ):
         """``output[e] = left.T @ right`` over expert ``e``'s rows."""
         expert = tl.program_id(0).to(tl.int64)
@@ -188,11 +189,12 @@ if triton is not None:
             + inner[:, None] * stride_ok
             + outer[None, :] * stride_on
         )
-        tl.store(
-            pointer,
-            accumulator.to(output_ptr.dtype.element_ty),
-            mask=inner_mask[:, None] & outer_mask[None, :],
-        )
+        mask = inner_mask[:, None] & outer_mask[None, :]
+        result = accumulator.to(output_ptr.dtype.element_ty)
+        if ACCUMULATE:
+            # Round the fresh product exactly as the ordinary store would before adding.
+            result = tl.load(pointer, mask, other=0) + result
+        tl.store(pointer, result, mask=mask)
 
 
 def _tile_prefix(offsets, block_rows):
@@ -279,16 +281,16 @@ def grouped_mm_dgrad(grad, weight, offsets):
 
 
 def grouped_mm_wgrad(
-    x, grad, offsets, weight_shape, dtype=None, *, order=None, top_k=1
+    x, grad, offsets, weight_shape, dtype=None, *, order=None, top_k=1, destination=None
 ):
     """Each expert's ``grad.T @ x`` over its rows -- the ``[experts, out, in]``
     weight gradient of :func:`grouped_mm_forward` -- summed at fp32 and
     returned at ``dtype``, ``x``'s when ``None``. The optional order maps
     each gradient row to its input token row as in grouped_mm_forward.
     """
-    output = torch.empty(
-        weight_shape, dtype=x.dtype if dtype is None else dtype, device=x.device
-    )
+    output = destination
+    if output is None:
+        output = x.new_empty(weight_shape, dtype=dtype or x.dtype)
     if triton is not None and x.is_cuda:
         bi, bj, bk, warps, stages = _tiles(
             weight_shape[1],
@@ -320,6 +322,7 @@ def grouped_mm_wgrad(
             order=order,
             TOP_K=top_k,
             ORDER_STRIDE=1 if order is None else order.stride(0),
+            ACCUMULATE=destination is not None,
             BI=bi,
             BJ=bj,
             BK=bk,
@@ -339,5 +342,9 @@ def grouped_mm_wgrad(
     )
     for expert in range(weight_shape[0]):
         selected = (row_experts == expert).unsqueeze(1).to(grad.dtype)
-        output[expert].copy_((grad * selected).T.to(output.dtype) @ x.to(output.dtype))
+        product = (grad * selected).T.to(output.dtype) @ x.to(output.dtype)
+        if destination is None:
+            output[expert].copy_(product)
+        else:
+            output[expert].add_(product)
     return output
