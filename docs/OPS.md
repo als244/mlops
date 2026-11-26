@@ -17,6 +17,7 @@ shapes, dtypes, effects, implementations and examples. Separate references cover
 - [DSA indexing and selected attention](#dsa-indexing-and-selected-attention)
 - [Hybrid linear-attention operations](#hybrid-linear-attention-operations)
 - [Mixture of experts](#mixture-of-experts)
+- [Residual mixing and convolutions](#residual-mixing-and-convolutions)
 - [Hyper-connections](#hyper-connections)
 - [Language-model epilogues](#language-model-epilogues)
 - [Implementation-control API](DISPATCH.md#implementation-control-api)
@@ -183,6 +184,9 @@ replay is correct.
 | `gelu` | activation | shape of input | `builtin.gelu.aten_explicit_backward` |
 | `rope`, `partial_rope` | position | shape of input | `builtin.rope.triton_table` / `builtin.partial_rope.triton` |
 | `build_rope_tables` | reusable position tables | FP32 cosine/sine `[rows,rotary_dim]` | construction helper |
+| [Relative GQA](#relative-grouped-query-attention) | packed causal attention | `[B,H,T,D]` | Triton or query-blocked PyTorch |
+| [AttnRes](#attention-residuals) | residual mixing | `[...,Q,D]` | Triton or PyTorch |
+| [Block-scaled expert projections](#block-scaled-expert-projections) | grouped MoE | `[rows,out_features]` | by GPU and checkpoint format |
 | `flash_attention` | dense attention | `[T,Hq,Dh]` | `builtin.flash_attention.aten` |
 | `index_scores`, `topk_indices` | DSA selection | `[T,T]`, `[T,K]` | `builtin.index_scores.einsum` / not dispatched |
 | `dsa_indexer_key_norm` | indexer normalization | shape of key | `builtin.dsa_indexer_key_norm.layer_norm` |
@@ -321,6 +325,10 @@ dimension. Backend shape errors are raised for incompatible inputs.
 normalized = rms_norm(hidden, norm.weight, eps=1e-5)
 ```
 
+### FP32 RMS transforms
+
+The `mlops.rms_norm` helpers normalize the final axis in FP32. `rms_normalize_fp32(x, eps=1e-6)` returns FP32 values. `rms_gain_cast(x, weight, eps, dtype)` applies a learned gain before casting. `rms_concat(left, right, eps, dtype)` independently normalizes two equal-shaped inputs and joins their features. On SM120, aligned BF16 or FP32 inputs with 2,304 features and at least 4,096 rows can write the requested cast or concatenation directly.
+
 ### `layer_norm`
 
 **Status:** Public
@@ -377,18 +385,6 @@ normalized = layer_norm(hidden, weight, bias, eps=1e-5)
 
 ### `l2_norm`
 
-`mlops.l2_norm.l2_clip_scale(x, max_norm, eps=1e-6)` returns one FP32
-scale per final-axis vector, with that axis retained. The scale equals
-`min(1, max_norm / (vector_norm(x.float()) + eps))`. Inkling applies it to
-queries, keys and relative-position projections before rounding to BF16.
-The operation keeps the FP32 division and clamp consistent across compiled stages.
-
-`clip_vector_norm(x, max_norm, gain=None, eps=1e-6)` applies an optional
-per-head feature gain, clips the resulting vector and casts once to the input
-dtype. On SM120, contiguous BF16 tensors with 128-wide heads use a fused
-implementation. It keeps one FP32 length per vector for backward. The input
-and gain both support gradients. Other layouts use the ordinary clipping scale.
-
 **Status:** Public
 
 **Signature**
@@ -435,6 +431,10 @@ q = l2_norm(q)  # [T,H,D]
 For strided inputs with feature width up to 512, `fla.l2_norm` reads the input
 strides directly and writes contiguous normalized output. This combines layout
 conversion with normalization for Q/K views of packed QKV tensors.
+
+### L2 clipping
+
+`mlops.l2_norm.l2_clip_scale(x, max_norm, eps=1e-6)` returns one FP32 scale per last-axis vector, `min(1, max_norm / (norm(x) + eps))`, with the axis retained. `clip_vector_norm(x, max_norm, gain=None, eps=1e-6)` applies an optional feature gain, clips in FP32 and rounds once to the input dtype. The SM120 kernel handles contiguous four-dimensional BF16 inputs with 128-wide heads and at least 65,536 elements. It saves one FP32 length per vector for backward.
 
 ### `gated_rms_norm`
 
@@ -885,6 +885,18 @@ then applies the value projection. `query[T,H,Dqk]`, `latent[T,L]`,
 Returns `[T,H,Dv]`; gradients cover queries, latent and both projection tensors.
 Use the original query/key attention `scale`, not the latent width. Projection
 absorption can change BF16 intermediate rounding relative to expanded K/V.
+
+### Relative grouped-query attention
+
+These operators take Q `[B,H,T,D]`, K and V `[B,G,T,D]` with `H % G == 0`, a relative-bias profile `[B,H,T,R]`, sink logits `[B,H,T,1]` and document-relative positions `[B,T]`. Each sink contributes to the softmax denominator and has a zero value vector. A zero window gives full causal attention. A positive window includes the current token and stops at document boundaries.
+
+| Operation | Execution |
+| --- | --- |
+| `mlops.relative_attention.relative_gqa_fused` | Streams score tiles on SM80+ for BF16 or FP16 and head widths 16, 32, 64 or 128. Other supported inputs use 128-row query blocks. |
+| `mlops.relative_attention.relative_gqa_query_blocks` | Uses PyTorch matrix products with an explicit positive query chunk size. Each block sees every allowed key. |
+| `mlops.projected_relative_attention.projected_relative_gqa` | Takes relative features and a projection matrix in place of the profile. Builds profiles for a chosen number of K/V heads at a time and replays each slice in backward. |
+
+All three return `[B,H,T,D]`. Backward differentiates Q, K, V, the relative bias and the sink. The projected version propagates the relative-bias gradient to the features and to a trainable projection.
 
 ## DSA indexing and selected attention
 
@@ -1770,49 +1782,6 @@ output, aux, counts, probability_sum = moe(
 )
 ```
 
-### Relative grouped-query attention
-
-`mlops.relative_attention.relative_gqa_query_blocks(q, k, v, profile, sink, positions, window, chunk_size)`
-computes grouped-query attention with learned relative logits and a learned softmax sink. Query, key and value tensors use `[batch, heads, tokens, head_dim]` with one key/value head per group of query heads. Each query head supplies a vector of relative logits and a scalar sink per token. Positions restart at document boundaries. A window of zero gives full causal attention. A positive window limits the visible history to that many tokens including the current token.
-
-The operator processes `chunk_size` query rows at a time and preserves visible keys across query blocks. Its backward recomputes each block's probabilities and accumulates key and value gradients in FP32. The operator uses PyTorch matrix products on CPU and CUDA.
-
-`relative_gqa_fused(q, k, v, profile, sink, positions, window)` has the same inputs except for the chunk size. It uses Triton on CUDA for BF16 or FP16 and head widths 16, 32, 64 or 128 on SM80 or later. Each query tile scans the visible key interval. Its online softmax starts with the learned sink, whose value is zero. A second pass rounds normalized probabilities to the activation dtype before the value product. Document-relative positions mask individual entries, including boundaries inside a tile. The custom backward returns derivatives for Q, K, V, profile and sink. The profile gradient uses contiguous token-major storage so the following bias projection can consume it as a matrix view. Each query head writes a disjoint gradient before the grouped K/V reduction. Unsupported geometries use 128-row query blocks.
-
-`mlops.projected_relative_attention.projected_relative_gqa` accepts relative features and the projection matrix. It builds the bias profile for a configurable number of K/V heads at a time and regenerates that slice in backward. Each head sees the entire packed sequence with the same causal, window and document masks. The returned gradients include the projection when it is trainable.
-
-
-### Attention residuals
-
-`mlops.attention_residual.attention_residual(states, queries, eps=1e-6)`
-mixes residual blocks independently for each token. BF16 or FP32 states have shape
-`[..., blocks, hidden]`. FP32 queries have shape `[hidden]` or `[queries, hidden]`.
-The result has shape `[..., queries, hidden]` and the same dtype as the states.
-Forward and backward load the residuals into FP32 for RMS normalization, query
-scores, softmax, mixing and their derivatives. The state gradient is stored in
-the state dtype. Trainable queries have FP32 gradient accumulation and output.
-
-Contiguous CUDA inputs with up to eight streams, four learned queries and width up to 4096 use fused Triton kernels. The LoRA backward computes only the state gradient when the queries are frozen. Training the queries additionally reduces their tokenwise contributions. Other layouts use the FP32 PyTorch implementation.
-
-`attention_residual_streams(states, queries, eps=1e-6)` takes a list of same-shaped `[..., hidden]` residuals. On supported CUDA shapes the forward and backward kernels receive the individual tensor pointers as launch arguments. Forward writes the mixture directly. Backward allocates a separate result for each requested state gradient. Frozen streams still contribute to the normalization and receive no gradient allocation. The portable implementation mixes individual streams using a small score tensor with one entry per token, query and block. The original `attention_residual` entry point accepts callers that already own a stacked tensor.
-
-The operations in `mlops.inkling_activation` preserve the checkpoint's rounding points for the residual short-convolution tap sum, sigmoid attention gate and routed softcapped SwiGLU. The router coefficient is applied before the activation is cast for the down projection.
-
-`packed_residual_conv(x, weight, positions)` applies static depthwise weights of shape `[channels, 1, taps]` to `[batch, tokens, channels]`. The CUDA kernel reads the in-document neighbors directly, accumulates taps in FP32 from oldest to newest, adds the residual and divides by `sqrt(taps + 1)`. The input gradient gathers future contributions in a fixed order. Trainable convolution weights receive a separate gradient reduction. Inkling's full-attention K/V convolutions use `mlops.dynamic_residual_conv.DynamicResidualConv.apply(x, static, coeff, positions)`. The static bank has shape `[taps, channels]` and the per-token projection has shape `[batch, time, heads, taps]`. Tap zero selects the current row. The CUDA four-tap path reads packed neighbors directly, forms their weights in FP32 registers and returns the residual sum divided by three in the input dtype. Backward gathers future contributions for the input and reduces channels for each projected tap. A trainable static bank also receives its weight gradient. The forward and backward schemas expose the compact operands to the compiler and register separate FLOP formulas.
-
-The normalized cross-pass message gate replays its FP32 projections and mixture from the narrow bottleneck in backward. CUDA fuses the row derivatives of mixing, RMS gain and tanh, and overwrites the two private projection buffers with their gradients. The portable path uses FP32 PyTorch derivatives. Both registered operators describe their output storage and logical FLOPs. [Message gate](../src/mlops/message_gate.py)
-
-
-`mlops.rms_norm.rms_normalize_fp32(x, eps=1e-6)` applies RMS normalization
-over the last dimension and returns FP32 values. This lets subsequent gains and
-projections select their own cast point.
-
-`rms_gain_cast(x, weight, eps, dtype)` applies a learned gain in FP32 and casts once to the requested output dtype. The SM120 row kernel serves aligned 2,304-column BF16 and FP32 activations with at least 4,096 rows, including interleaved Q/K/V streams. Its reduction order matches the PyTorch CUDA FP32 row mean on this geometry. Both the input and the gain support differentiation.
-
-`rms_concat(left, right, eps, dtype)` normalizes two equal-shaped inputs
-independently and concatenates their final axes. For the same SM120 row
-geometry, it writes both normalized vectors directly into the output dtype.
-
 ### `sigmoid_topk`
 
 `sigmoid_topk(logits, correction_bias, top_k, *, groups=1,
@@ -1832,23 +1801,40 @@ The `mlops.groupwise_experts` module accepts rows already sorted by expert. An I
 
 | Call | Weight and scale layout | Activation and input-gradient computation |
 | --- | --- | --- |
-| `native_grouped_linear(x, payload, scales, offsets, amax, denominator)` | NVFP4 E2M1 nibbles, low first. E4M3 scales per 16 columns, FP32 amax per expert and one FP32 denominator. | BF16 inputs quantized per token using four-over-six MAE. Blackwell block-scaled MMA. MXFP8 input gradients. |
-| `native_grouped_linear(x, payload, scales, offsets)` | MXFP8 E4M3 values with a UE8M0 exponent per 32 columns of each stored row. | MXFP8 activations with round-up power-of-two scales and round-to-nearest values. MXFP8 input gradients. |
+| `native_grouped_linear(x, payload, scales, offsets, amax, denominator)` | NVFP4 E2M1 nibbles, low first. E4M3 scales per 16 columns, FP32 amax per expert and one FP32 denominator. | BF16 inputs quantized per token using four-over-six MAE. |
+| `native_grouped_linear(x, payload, scales, offsets)` | MXFP8 E4M3 values with a UE8M0 exponent per 32 columns of each stored row. | MXFP8 activations with round-up power-of-two scales and round-to-nearest values. |
 | `grouped_linear(x, payload, scales, offsets, factor=None)` | Same source bytes. For NVFP4 pass the FP32 ratio `amax / denominator`. | BF16 or FP16 activation and decoded-weight GEMMs in both orientations. |
 
-On CUDA the floating-point path decodes each active expert's weights once per projection in output-column tiles. Both forward and input-gradient tiles use the ordinary grouped GEMM, the same expert offsets and a shared tile prefix. Each GEMM writes directly to its slice of the final output. One scratch allocation targets 128 MiB and rounds the tile width down to a power of two. Preloaded floating-point weights can go directly to `mlops.lora.grouped.grouped_linear`.
+The floating-point CUDA path decodes active weights in output-column tiles and calls the ordinary grouped GEMM in forward and backward. A reusable buffer targets 128 MiB. For predecoded weights, call `mlops.lora.grouped.grouped_linear` directly.
 
-`routed_native_grouped_linear(x, order, slots, payload, scales, offsets, ..., keep_rows=False)` accepts token-major BF16 and the assignment permutation and inverse from `mlops.lora.routing.layout`. SM90 and SM120 gather the source token while encoding the activation with its original checkpoint recipe. With `adapter=A`, the op also performs the rank-reducing adapter projection and returns `(low, projection)`. The adapter projection and its weight gradient read the original BF16 token rows by index, preserving the order of each grouped reduction. This avoids allocating the full-width BF16 assignment buffer in either direction. Without an adapter, the first result is `None` and the CUDA kernel writes only codes and scales. An explicit low-level `keep_rows=True` request returns the BF16 rows. The backward combines any adapter cotangent with the frozen-base input gradient before reducing across the token's assignments.
+`routed_native_grouped_linear(x, order, slots, payload, scales, offsets, ...)` accepts token-major BF16 and the maps from `mlops.lora.routing.layout`. SM90 and SM120 fuse gathering with activation quantization. With `adapter=A`, the call returns the indexed rank-reducing adapter product and the frozen projection. A base-only call returns `(None, projection)`. Set `keep_rows=True` to request full-width BF16 assignment rows in place of an adapter.
 
-Both native calls select through the `microscaled_expert_linear` registry. The SM90 implementation decodes each block in registers for BF16 MMA. SM120 uses block-scaled NVFP4 MMA and defaults to the existing BF16 accumulation of decoded MXFP8 operands. To request native MXFP8 MMA with its distinct accumulation rounding, use `use_implementation("microscaled_expert_linear", "builtin.microscaled_expert_linear.sm120_block_scaled")`. The composed provider uses separate dispatch and quantization and supplies the CPU reference.
+The `microscaled_expert_linear` registry selects the provider. SM90 uses decoded operands in BF16 MMA. SM120 defaults to block-scaled MMA for NVFP4 and BF16 MMA on decoded MXFP8 operands. An explicit `use_implementation("microscaled_expert_linear", "builtin.microscaled_expert_linear.sm120_block_scaled")` selects native MXFP8 MMA with different accumulation rounding. The composed provider supplies the CPU reference.
 
-The routed softcapped SwiGLU backward processes one expert assignment per row. It shares capped gate, sigmoid and up values between the interleaved input gradients and the router-weight reduction. Contiguous CUDA inputs with up to 4,096 expert features use the Triton kernel.
+During checkpoint backward, cotangents use 32-value MXFP8 groups and the transposed expert weights use stochastic MXFP8 rounding. The captured graph owns the random draw. At an average of 64 or more assignments per expert, CUDA prepares the transpose once and processes at most 16,384 cotangent rows at a time. SM120 can consume the packed transpose when its reduction width is divisible by 32. Partial final groups use zero padding for scale selection. Smaller batches round weights inside the product. [Kernel provenance](../src/mlops/kernels/microscaling/provenance.json)
 
-The grouped LoRA backward can accumulate a weight gradient into a caller-owned buffer. The GEMM rounds each new contribution to the gradient dtype before adding the prior value. The caller supplies exclusive, nonoverlapping storage and determines the order of recurrent and microbatch contributions. The input gradient uses the ordinary grouped product.
+`mlops.inkling_activation.routed_softcapped_swiglu` applies the router weight before rounding the input to the down projection. Its CUDA backward fuses both feature derivatives and the router-weight reduction for contiguous rows with up to 4,096 expert features. Grouped LoRA backward also supports an explicit caller-owned weight-gradient destination. It rounds each contribution before adding the existing value. The caller must own the buffer exclusively and order its updates.
 
-The native backward rounds each cotangent row in groups of 32 and stochastically requantizes the transposed weight to MXFP8. Capture records the random draw so the worker can checkpoint and replay it. With at least 64 assigned rows per expert on average, CUDA prepares the stochastic transpose once per call. A BF16 cotangent on SM120 with reduction width divisible by 32 uses a grouped GEMM that reads the E4M3 codes and E8M0 scales directly. Other supported shapes and devices use the decoded bank. The two matrix instructions can round the dot products differently with identical operands and random draws.
+## Residual mixing and convolutions
 
-Both implementations hold at most 16,384 rounded cotangent rows and write each result to its final position. Smaller batches round weights inside the row-tiled product. The CPU implementation provides a format reference for small inputs. [Kernel provenance](../src/mlops/kernels/microscaling/provenance.json)
+### Attention residuals
+
+`mlops.attention_residual.attention_residual_streams(states, queries, eps=1e-6)` takes a list of same-shaped BF16 or FP32 residuals `[...,D]` and FP32 queries `[D]` or `[Q,D]`. It mixes the RMS-normalized streams independently per token and returns `[...,Q,D]` in the state dtype. `attention_residual` accepts already-stacked states `[...,streams,D]`.
+
+CUDA kernels accept up to eight contiguous streams, four queries and 4,096 features. The stream form reads each tensor directly and returns separate gradients for the requested inputs. Query gradients and the normalization, softmax and mixing arithmetic use FP32. Other layouts use the PyTorch implementation.
+
+`mlops.inkling_activation.sigmoid_gated_value(value, gate)` multiplies the value by the sigmoid of the gate in FP32 and rounds to the value dtype. The recurrent `mlops.message_gate.normalized_message_gate` reconstructs its two wide projections from the narrow bottleneck in backward. CUDA fuses the row derivatives of the gate, RMS gain and tanh. [Message gate](../src/mlops/message_gate.py)
+
+### Packed residual convolutions
+
+Both convolutions consume `x[batch,tokens,channels]` and packed positions, accumulate in FP32 and return the input dtype.
+
+| Operation | Taps and normalization |
+| --- | --- |
+| `mlops.inkling_activation.packed_residual_conv(x, weight, positions)` | Static weights `[channels,1,taps]` run oldest to newest. The residual sum is divided by `sqrt(taps + 1)`. |
+| `mlops.dynamic_residual_conv.DynamicResidualConv.apply(x, static, coeff, positions)` | Static weights `[taps,channels]` and per-token coefficients `[batch,tokens,heads,taps]` use tap zero for the current token. The four-tap CUDA path forms the weights in registers and divides the residual sum by three. |
+
+Backward gathers in-document contributions to the input. Trainable static weights receive a reduction across tokens, and dynamic coefficients receive one derivative per token, head and tap.
 
 ## Hyper-connections
 
