@@ -156,19 +156,6 @@ def _tap_backward(ctx, grad):
 residual_tap_mix.register_autograd(_tap_backward, setup_context=_tap_context)
 
 
-class ResidualTapMix(torch.autograd.Function):
-    """Expose the same tap derivative to functional gradient transforms."""
-
-    @staticmethod
-    def forward(windows, weights, residual, divisor, ordered):
-        return torch.ops.mlops.residual_tap_mix.default(
-            windows, weights, residual, divisor, ordered
-        )
-
-    setup_context = staticmethod(_tap_context)
-    backward = staticmethod(_tap_backward)
-
-
 @flop_formula(residual_tap_mix)
 def _tap_cost(windows, weights, residual, divisor, ordered, out_val=None):
     return windows.numel() * 2 + residual.numel() * 2
