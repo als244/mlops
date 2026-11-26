@@ -28,10 +28,18 @@ if triton is not None:
         D: tl.constexpr,
         EPS: tl.constexpr,
         BR: tl.constexpr,
+        SECOND=None,
+        SECOND_STRIDE: tl.constexpr = 0,
     ):
         row = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
         lane = tl.arange(0, 128)
         base = X + row[:, None] * SX
+        out = O + row[:, None] * D
+        if SECOND is not None:
+            half = tl.program_id(1)
+            if half == 1:
+                base = SECOND + row[:, None] * SECOND_STRIDE
+            out = O + row[:, None] * (2 * D) + half * D
         square = tl.full((BR, 128), 0, tl.float32)
         for start in tl.static_range(0, D, 128):
             x = tl.load(base + start + lane[None, :], row[:, None] < T, other=0).to(
@@ -53,7 +61,7 @@ if triton is not None:
             y = x * inv[:, None]
             if W is not None:
                 y *= tl.load(W + start + lane).to(tl.float32)[None, :]
-            tl.store(O + row[:, None] * D + start + lane[None, :], y, row[:, None] < T)
+            tl.store(out + start + lane[None, :], y, row[:, None] < T)
 
     @triton.jit
     def _forward_kernel(
@@ -240,6 +248,26 @@ def fp32_row(x, weight, eps, dtype):
         width,
         eps,
         4,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+def fp32_row_pair(left, right, eps, dtype):
+    rows, width = left.numel() // left.shape[-1], left.shape[-1]
+    out = left.new_empty((*left.shape[:-1], 2 * width), dtype=dtype)
+    _rms_fp32_row[(triton.cdiv(rows, 4), 2)](
+        left,
+        None,
+        out,
+        rows,
+        left.stride(-2),
+        width,
+        eps,
+        4,
+        right,
+        right.stride(-2),
         num_warps=4,
         enable_fp_fusion=False,
     )

@@ -383,6 +383,12 @@ scale per final-axis vector, with that axis retained. The scale equals
 queries, keys and relative-position projections before rounding to BF16.
 The operation keeps the FP32 division and clamp consistent across compiled stages.
 
+`clip_vector_norm(x, max_norm, gain=None, eps=1e-6)` applies an optional
+per-head feature gain, clips the resulting vector and casts once to the input
+dtype. On SM120, contiguous BF16 tensors with 128-wide heads use a fused
+implementation. It keeps one FP32 length per vector for backward. The input
+and gain both support gradients. Other layouts use the ordinary clipping scale.
+
 **Status:** Public
 
 **Signature**
@@ -1802,6 +1808,10 @@ over the last dimension and returns FP32 values. This lets subsequent gains and
 projections select their own cast point.
 
 `rms_gain_cast(x, weight, eps, dtype)` applies a learned gain in FP32 and casts once to the requested output dtype. The SM120 row kernel serves aligned 2,304-column BF16 and FP32 activations with at least 4,096 rows, including interleaved Q/K/V streams. Its reduction order matches the PyTorch CUDA FP32 row mean on this geometry. Both the input and the gain support differentiation.
+
+`rms_concat(left, right, eps, dtype)` normalizes two equal-shaped inputs
+independently and concatenates their final axes. For the same SM120 row
+geometry, it writes both normalized vectors directly into the output dtype.
 
 ### `sigmoid_topk`
 

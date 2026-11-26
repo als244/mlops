@@ -6,7 +6,7 @@ import torch
 
 from .dispatch import resolve_implementation
 from .dispatch.costs import flop_formula
-from .kernels.rms_norm import can_use_fp32_row, fp32_row
+from .kernels.rms_norm import can_use_fp32_row, fp32_row, fp32_row_pair
 
 
 def _normalized_fp32(x, eps):
@@ -35,9 +35,14 @@ def _normalize_context(ctx, inputs, output):
 
 def _normalize_backward(ctx, grad):
     (x,) = ctx.saved_tensors
-    y, inverse_rms = _normalized_fp32(x, ctx.eps)
+    return _normalize_grad(x, grad, ctx.eps), None
+
+
+def _normalize_grad(x, grad, eps):
+    y, inverse_rms = _normalized_fp32(x, eps)
+    grad = grad.float()
     dx = (grad - (grad * y).mean(-1, keepdim=True) * y) * inverse_rms
-    return dx.to(x.dtype), None
+    return dx.to(x.dtype)
 
 
 rms_normalize_fp32.register_autograd(
@@ -48,6 +53,70 @@ rms_normalize_fp32.register_autograd(
 @flop_formula(rms_normalize_fp32)
 def _normalize_flops(x, eps=1e-6, *, out_val=None):
     return 3 * (x.numel() + x.shape[:-1].numel())
+
+
+def _can_pair(left, right):
+    return (
+        left.dtype == right.dtype
+        and left.device == right.device
+        and can_use_fp32_row(left)
+        and can_use_fp32_row(right)
+    )
+
+
+@torch.library.custom_op("mlops::rms_concat", mutates_args=())
+def _rms_concat(
+    left: torch.Tensor, right: torch.Tensor, eps: float, dtype: torch.dtype
+) -> torch.Tensor:
+    if left.shape != right.shape:
+        raise ValueError("RMS concatenation needs two inputs of equal shape")
+    if _can_pair(left, right) and left.data_ptr() % 16 == right.data_ptr() % 16 == 0:
+        return fp32_row_pair(left, right, eps, dtype)
+    return torch.cat(
+        (_normalized_fp32(left, eps)[0], _normalized_fp32(right, eps)[0]), dim=-1
+    ).to(dtype)
+
+
+@_rms_concat.register_fake
+def _pair_fake(left, right, eps, dtype):
+    return left.new_empty((*left.shape[:-1], 2 * left.shape[-1]), dtype=dtype)
+
+
+def _pair_context(ctx, inputs, output):
+    left, right, ctx.eps, _ = inputs
+    ctx.save_for_backward(left, right)
+
+
+def _pair_backward(ctx, grad):
+    left, right = ctx.saved_tensors
+    grad_left, grad_right = grad.chunk(2, dim=-1)
+    return (
+        _normalize_grad(left, grad_left, ctx.eps) if ctx.needs_input_grad[0] else None,
+        _normalize_grad(right, grad_right, ctx.eps)
+        if ctx.needs_input_grad[1]
+        else None,
+        None,
+        None,
+    )
+
+
+_rms_concat.register_autograd(_pair_backward, setup_context=_pair_context)
+
+
+@flop_formula(_rms_concat)
+def _pair_flops(left, right, eps, dtype, *, out_val=None):
+    return 2 * _normalize_flops(left, eps)
+
+
+def rms_concat(left, right, eps, dtype):
+    """Independently normalize two equal-shaped inputs in FP32 and join their features."""
+    if left.shape != right.shape:
+        raise ValueError("RMS concatenation needs two inputs of equal shape")
+    if _can_pair(left, right):
+        return _rms_concat(left, right, eps, dtype)
+    return torch.cat(
+        (rms_normalize_fp32(left, eps), rms_normalize_fp32(right, eps)), dim=-1
+    ).to(dtype)
 
 
 @torch.library.custom_op("mlops::rms_gain_cast", mutates_args=())
@@ -129,4 +198,4 @@ def rms_norm(
     return implementation.apply(x, weight, float(eps), bool(zero_centered))
 
 
-__all__ = ["rms_gain_cast", "rms_norm", "rms_normalize_fp32"]
+__all__ = ["rms_concat", "rms_gain_cast", "rms_norm", "rms_normalize_fp32"]

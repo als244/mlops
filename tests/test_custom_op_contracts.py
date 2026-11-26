@@ -17,7 +17,7 @@ from mlops import (
     routing,
 )
 from mlops.attention_residual import attention_residual, attention_residual_streams
-from mlops.l2_norm import l2_clip_scale
+from mlops.l2_norm import _clip_vector_norm, l2_clip_scale
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import routing as lora_routing
 from mlops.preparation.packed_sequence import _prepare_op
@@ -96,10 +96,12 @@ FORWARD_OPERATORS = {
     "routed_softcapped_swiglu": inkling_activation.routed_softcapped_swiglu,
     "relative_gqa_query_blocks": relative_gqa_query_blocks,
     "l2_clip_scale": l2_clip_scale,
+    "clip_vector_norm": _clip_vector_norm,
     "attention_residual": attention_residual,
     "attention_residual_streams": attention_residual_streams,
     "rms_normalize_fp32": rms_norm.rms_normalize_fp32,
     "rms_gain_cast": rms_norm._gain_cast,
+    "rms_concat": rms_norm._rms_concat,
     "stable_normalized_sigmoid_topk": routing._stable_normalized,
     "groupwise_expert_linear": groupwise_experts._product,
     "microscaled_expert_linear": groupwise_experts._native,
@@ -853,6 +855,16 @@ OPCHECK_CASES = (
         "l2_clip_scale",
         l2_clip_scale,
         lambda: (_parameter(3, 32), 2.0, 1e-6),
+    ),
+    (
+        "clip_vector_norm",
+        _clip_vector_norm,
+        lambda: (_parameter(1, 3, 2, 16), 2.0, _parameter(2, 16), 1e-6),
+    ),
+    (
+        "rms_concat",
+        rms_norm._rms_concat,
+        lambda: (_parameter(3, 32), _parameter(3, 32), 1e-6, torch.bfloat16),
     ),
     (
         "rms_normalize_fp32",

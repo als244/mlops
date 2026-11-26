@@ -9,6 +9,8 @@ from mlops.inkling_activation import (
     routed_softcapped_swiglu,
     sigmoid_gated_value,
 )
+from mlops.l2_norm import clip_vector_norm, l2_clip_scale
+from mlops.rms_norm import rms_concat, rms_normalize_fp32
 
 
 @pytest.mark.skipif(
@@ -48,6 +50,62 @@ def test_fused_rms_preserves_checkpoint_rounding_and_weight_gradient(
             rtol=2e-6 + (2**-8 if storage_dtype == torch.bfloat16 else 0),
         )
         assert torch.equal(dw, ref_dw)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="SM120 message-gate rows",
+)
+def test_rms_concat_reads_strided_messages_and_preserves_both_gradients():
+    torch.manual_seed(41)
+    width = 2304
+    x = torch.randn(
+        1, 4099, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    bank = torch.randn(1, 4099, 4, width, device="cuda", dtype=x.dtype)
+    msg = bank[:, :, 2].detach().requires_grad_()
+    observed = rms_concat(x, msg, 1e-6, x.dtype)
+    expected = torch.cat((rms_normalize_fp32(x), rms_normalize_fp32(msg)), -1).to(
+        x.dtype
+    )
+    assert torch.equal(observed, expected)
+    grad = torch.randn_like(observed)
+    for dx, ref in zip(
+        torch.autograd.grad(observed, (x, msg), grad),
+        torch.autograd.grad(expected, (x, msg), grad),
+        strict=True,
+    ):
+        assert torch.equal(dx, ref)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="SM120 head clipping",
+)
+@pytest.mark.parametrize("has_gain", [False, True])
+def test_clip_vector_norm_preserves_head_rounding_and_full_parameter_gradients(
+    has_gain,
+):
+    torch.manual_seed(37)
+    x = torch.randn(2, 513, 8, 128, device="cuda", dtype=torch.bfloat16)
+    x[:, ::2] *= 3
+    x[:, 0] = 0
+    x.requires_grad_()
+    gain = torch.randn(8, 128, device="cuda", requires_grad=True) if has_gain else None
+    limit = 22.627416997969522
+    raw = x.float() if gain is None else x.float() * gain
+    expected = (raw * l2_clip_scale(raw, limit)).to(x.dtype)
+    observed = clip_vector_norm(x, limit, gain)
+    assert torch.equal(observed, expected)
+    # Attention supplies head-major gradients to the token-major projection.
+    grad = torch.randn(2, 8, 513, 128, device="cuda", dtype=x.dtype).transpose(1, 2)
+    inputs = (x,) if gain is None else (x, gain)
+    for dx, ref in zip(
+        torch.autograd.grad(observed, inputs, grad),
+        torch.autograd.grad(expected, inputs, grad),
+        strict=True,
+    ):
+        torch.testing.assert_close(dx, ref, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

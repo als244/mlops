@@ -59,6 +59,20 @@ def cases(tokens):
 
     gain = tensor(hidden, dtype=f32)
     yield "rms_normalize_fp32", (x,), t * (3 * hidden + 3), (xf,)
+    yield (
+        "rms_concat",
+        (x, x, 1e-6, x.dtype),
+        6 * t * (hidden + 1),
+        (tensor(1, t, 2 * hidden),),
+    )
+    for head_gain in (None, tensor(h, d, dtype=f32)):
+        head_input = tensor(1, t, h, d)
+        yield (
+            "clip_vector_norm",
+            (head_input, 2.0, head_gain, 1e-6),
+            t * h * ((3 + int(head_gain is not None)) * d + 4),
+            (head_input, tensor(1, t, h, 1, dtype=f32)),
+        )
     yield "rms_gain_cast", (xf, gain, 1e-6, x.dtype), t * (4 * hidden + 3), (x,)
     yield "l2_clip_scale", (x, 8.0), t * (2 * hidden + 3), (tensor(1, t, 1, dtype=f32),)
     conv = tensor(hidden, 1, 4)
