@@ -6,6 +6,32 @@ import torch
 from mlops.groupwise_experts import grouped_linear
 
 
+@pytest.mark.parametrize("rows,width", [(3, 35), (65, 16)])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_checkpoint_dgrad_with_partial_mxfp8_block(rows, width, device):
+    from mlops.groupwise_experts import checkpoint_cuda_available, native_grouped_linear
+
+    if device == "cuda" and (
+        not torch.cuda.is_available()
+        or not checkpoint_cuda_available(torch.device(device), torch.float8_e4m3fn)
+    ):
+        pytest.skip("CUDA checkpoint MXFP8 required")
+    torch.manual_seed(27)
+    # Signed powers of two are exact in both quantization passes. This
+    # exercises a partial final block and both CUDA row-count dispatches.
+    weight = torch.randint(0, 2, (1, width, 32), device=device).float() * 2 - 1
+    payload = weight.to(torch.float8_e4m3fn)
+    scales = torch.full((1, width, 1), 127, dtype=torch.uint8, device=device)
+    offsets = torch.tensor([0, rows], dtype=torch.int32, device=device)
+    x = torch.ones(rows, 32, dtype=torch.bfloat16, device=device, requires_grad=True)
+    y = native_grouped_linear(x, payload, scales, offsets)
+    grad = torch.randint(0, 2, y.shape, device=device).bfloat16() * 2 - 1
+    (dx,) = torch.autograd.grad(y, x, grad)
+    torch.testing.assert_close(
+        dx, (grad.float() @ weight[0]).bfloat16(), rtol=0, atol=0
+    )
+
+
 def test_checkpoint_provider_selects_by_device_and_format(monkeypatch):
     from types import SimpleNamespace
 

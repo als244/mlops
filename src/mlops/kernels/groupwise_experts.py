@@ -433,7 +433,7 @@ def prequantized_dgrad(
             )
         else:
             _mxfp8_dgrad_rows[(count,)](
-                chunk, scratch, k, chunk.stride(), triton.next_power_of_2(k)
+                chunk, scratch, k, chunk.stride(), max(32, triton.next_power_of_2(k))
             )
             prefix = _tile_prefix(bounds, tiles[0])
             grouped_mm_out(scratch, weight, bounds, destination, prefix, tiles)

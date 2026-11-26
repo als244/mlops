@@ -195,6 +195,27 @@ def _native_flops(x, payload, scales, offsets, amax, denominator, out_val=None):
     return expert_projection_flops(x.shape[0], x.shape[1], payload.shape[1])
 
 
+def _cpu_mxfp8_rows(values, generator=None):
+    from torch.nn.functional import pad
+
+    from ...microscaling import mxfp8
+
+    width = values.shape[-1]
+    random = (
+        torch.rand(values.shape, generator=generator) if generator is not None else None
+    )
+    # The transposed reduction can end inside a 32-value block. CUDA masks
+    # its tail with zero. Draw random values only for actual weight elements.
+    if padding := -width % 32:
+        values = pad(values, (0, padding))
+        if random is not None:
+            random = pad(random, (0, padding))
+    codes, scales = mxfp8(values, random)
+    return decode_groups(codes, scales, dtype=torch.float32).reshape_as(values)[
+        ..., :width
+    ]
+
+
 @torch.library.custom_op("mlops::microscaled_expert_dgrad", mutates_args=())
 def _mx_dgrad(
     grad: torch.Tensor,
@@ -219,11 +240,8 @@ def _mx_dgrad(
                 grad, payload, scales, offsets, factor, seed, block_scaled=block_scaled
             )
         return grouped_product(grad, payload, scales, offsets, factor, True, seed=seed)
-    from ...microscaling import mxfp8
-
     generator = torch.Generator().manual_seed(int(seed))
-    gq, gs = mxfp8(grad)
-    g = decode_groups(gq, gs, dtype=torch.float32).reshape_as(grad)
+    g = _cpu_mxfp8_rows(grad)
     k = payload.shape[2] * (2 if factor is not None else 1)
     result = grad.new_empty((grad.shape[0], k))
     for e, (lo, hi) in enumerate(itertools.pairwise(offsets.tolist())):
@@ -239,10 +257,7 @@ def _mx_dgrad(
             .reshape(grad.shape[1], k)
             .T
         )
-        mq, ms = mxfp8(weight, torch.rand(weight.shape, generator=generator))
-        result[lo:hi] = (
-            g[lo:hi] @ decode_groups(mq, ms, dtype=torch.float32).reshape_as(weight).T
-        )
+        result[lo:hi] = g[lo:hi] @ _cpu_mxfp8_rows(weight, generator).T
     return result
 
 
