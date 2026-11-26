@@ -6,6 +6,19 @@ from mlops.l2_norm import l2_clip_scale
 from mlops.rms_norm import rms_normalize_fp32
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta", "cuda"])
+def test_residual_query_width_matches_in_stacked_and_stream_forms(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    states = torch.ones(3, 2, 16, device=device)
+    for shape in ((17,), (2, 8)):
+        query = torch.ones(shape, device=device)
+        with pytest.raises(ValueError, match="feature width"):
+            attention_residual(states, query)
+        with pytest.raises(ValueError, match="feature width"):
+            attention_residual_streams(list(states.unbind(-2)), query)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_l2_clip_scale_and_vjp_for_zero_unclipped_and_clipped_vectors(dtype):
     x = torch.tensor(

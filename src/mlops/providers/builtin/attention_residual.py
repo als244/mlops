@@ -6,6 +6,38 @@ from ...dispatch.costs import flop_formula
 from .rms_transforms import _normalized_fp32
 
 
+def _output_shape(states, queries):
+    if isinstance(states, torch.Tensor):
+        if states.ndim < 2 or states.shape[-2] == 0:
+            raise ValueError("expected a residual stream axis before the feature axis")
+        x, prefix = states, states.shape[:-2]
+    else:
+        if not states or states[0].ndim < 1:
+            raise ValueError(
+                "expected at least one residual stream with a feature axis"
+            )
+        x = states[0]
+        if any(
+            v.shape != x.shape or v.dtype != x.dtype or v.device != x.device
+            for v in states[1:]
+        ):
+            raise ValueError("residual streams must share shape, device and dtype")
+        prefix = x.shape[:-1]
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("attention residuals require BF16 or FP32 states")
+    if (
+        queries.ndim not in (1, 2)
+        or queries.shape[-1] != x.shape[-1]
+        or not queries.numel()
+        or queries.device != x.device
+        or queries.dtype != torch.float32
+    ):
+        raise ValueError(
+            "expected colocated FP32 queries with the residual feature width"
+        )
+    return (*prefix, queries.numel() // x.shape[-1], x.shape[-1])
+
+
 def _weights(states, queries, eps):
     values, inverse_rms = _normalized_fp32(states, eps)
     query = queries.reshape(-1, states.shape[-1])
@@ -21,13 +53,7 @@ def attention_residual(
     states: torch.Tensor, queries: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     """Mix BF16 or FP32 residual states in FP32 and store the result in the state dtype."""
-    if (
-        states.dtype not in (torch.bfloat16, torch.float32)
-        or queries.dtype != torch.float32
-    ):
-        raise ValueError(
-            "attention residuals require BF16 or FP32 states and FP32 queries"
-        )
+    _output_shape(states, queries)
     if states.is_cuda:
         from ...kernels import attention_residual as kernel
 
@@ -40,8 +66,7 @@ def attention_residual(
 
 @attention_residual.register_fake
 def _fake(states, queries, eps=1e-6):
-    width = states.shape[-1]
-    return states.new_empty((*states.shape[:-2], queries.numel() // width, width))
+    return states.new_empty(_output_shape(states, queries))
 
 
 def _context(ctx, inputs, output):
@@ -117,25 +142,8 @@ def attention_residual_streams(
     states: list[torch.Tensor], queries: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     """Mix separate residual tensors directly, preserving their storage dtype."""
-    if not states or states[0].ndim < 1 or states[0].shape[-1] == 0:
-        raise ValueError("attention residuals need at least one nonempty feature axis")
+    shape = _output_shape(states, queries)
     x = states[0]
-    if x.dtype not in (torch.bfloat16, torch.float32) or any(
-        v.shape != x.shape or v.dtype != x.dtype or v.device != x.device for v in states
-    ):
-        raise ValueError(
-            "expected residual streams of the same shape, device and BF16 or FP32 dtype"
-        )
-    if (
-        queries.ndim not in (1, 2)
-        or queries.shape[-1] != x.shape[-1]
-        or not queries.numel()
-        or queries.device != x.device
-        or queries.dtype != torch.float32
-    ):
-        raise ValueError(
-            "expected colocated FP32 queries with the residual feature width"
-        )
     if x.is_cuda:
         from ...kernels import attention_residual as kernel
 
@@ -143,7 +151,7 @@ def attention_residual_streams(
             return kernel.forward(tuple(states), queries, eps)
     with torch.autocast(device_type=x.device.type, enabled=False):
         normalized, _, probs = _stream_weights(states, queries, eps)
-        out = x.new_zeros((*probs.shape[:-1], x.shape[-1]), dtype=torch.float32)
+        out = x.new_zeros(shape, dtype=torch.float32)
         for i, (value, _) in enumerate(normalized):
             out.addcmul_(probs[..., i, None], value.unsqueeze(-2))
         return out.to(x.dtype)
@@ -151,8 +159,8 @@ def attention_residual_streams(
 
 @attention_residual_streams.register_fake
 def _streams_fake(states, queries, eps=1e-6):
-    x = states[0]
-    return x.new_empty((*x.shape[:-1], queries.numel() // x.shape[-1], x.shape[-1]))
+    shape = _output_shape(states, queries)
+    return states[0].new_empty(shape)
 
 
 @torch.library.custom_op(
