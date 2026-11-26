@@ -4,6 +4,24 @@ import torch
 from mlops.relative_attention import relative_gqa_fused, relative_gqa_query_blocks
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+@pytest.mark.parametrize("extra_head", ["value", "sink"])
+def test_relative_attention_rejects_unmatched_heads_before_slicing(device, extra_head):
+    from mlops.projected_relative_attention import projected_relative_gqa
+
+    q = torch.ones(1, 4, 3, 16, device=device)
+    k = q[:, :2]
+    v = q[:, :3] if extra_head == "value" else k
+    sink = torch.zeros(1, 4 + (extra_head == "sink"), 3, 1, device=device)
+    positions = torch.arange(3, device=device)[None]
+    features = q[..., :2]
+    projection = torch.ones(2, 7, device=device)
+    with pytest.raises(ValueError, match="geometry"):
+        projected_relative_gqa(q, k, v, features, projection, sink, positions, 0, 1)
+    with pytest.raises(ValueError, match="geometry"):
+        relative_gqa_query_blocks(q, k, v, features @ projection, sink, positions, 0, 2)
+
+
 def dense_relative_attention(q, k, v, profile, sink, positions, window):
     tokens = q.shape[2]
     i = torch.arange(tokens, device=q.device)

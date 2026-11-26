@@ -8,36 +8,34 @@ from ...dispatch.costs import flop_formula
 from .relative_attention import (
     _attention_flops,
     _fused_backward,
+    _validate,
     relative_gqa_fused,
 )
 
 
 def _groups(q, k, groups_per_chunk: int) -> Iterator[tuple[slice, slice]]:
     heads, groups = q.shape[1], k.shape[1]
-    if groups_per_chunk < 1 or groups < 1 or heads % groups:
-        raise ValueError("head chunks require a positive size and complete GQA groups")
     repeat = heads // groups
     for start in range(0, groups, groups_per_chunk):
         end = min(start + groups_per_chunk, groups)
         yield slice(start * repeat, end * repeat), slice(start, end)
 
 
-def _check(q, relative, projection):
+def _check(q, k, v, relative, projection, sink, positions, window, groups_per_chunk):
+    # Check the complete set of heads before slicing. Slices can discard an
+    # extra value or sink head and leave its backward result unwritten.
+    _validate(q, k, v, relative, sink, positions, window)
+    if groups_per_chunk < 1:
+        raise ValueError("head chunk size must be positive")
     if (
-        relative.ndim != 4
-        or relative.shape[:3] != q.shape[:3]
-        or projection.ndim != 2
+        projection.ndim != 2
         or relative.shape[-1] != projection.shape[0]
+        or projection.shape[1] < 1
     ):
         raise ValueError(
             "relative features must match the query and projection geometry"
         )
-    if (
-        relative.device != q.device
-        or projection.device != q.device
-        or relative.dtype != q.dtype
-        or projection.dtype != q.dtype
-    ):
+    if projection.device != q.device or projection.dtype != q.dtype:
         raise ValueError(
             "relative features and projection must match the query device and dtype"
         )
@@ -56,7 +54,7 @@ def projected_relative_gqa(
     groups_per_chunk: int,
 ) -> torch.Tensor:
     """Project relative features for one group of heads at a time over the full sequence."""
-    _check(q, relative, projection)
+    _check(q, k, v, relative, projection, sink, positions, window, groups_per_chunk)
     out = q.new_empty(q.shape)
     for h, g in _groups(q, k, groups_per_chunk):
         profile = relative[:, h] @ projection
@@ -71,6 +69,7 @@ def projected_relative_gqa(
 
 @projected_relative_gqa.register_fake
 def _fake(q, k, v, relative, projection, sink, positions, window, groups_per_chunk):
+    _check(q, k, v, relative, projection, sink, positions, window, groups_per_chunk)
     return q.new_empty(q.shape)
 
 
@@ -103,6 +102,7 @@ def _backward(
     torch.Tensor | None,
     torch.Tensor,
 ]:
+    _check(q, k, v, relative, projection, sink, positions, window, groups_per_chunk)
     dq, dk, dv, dr, ds = (x.new_empty(x.shape) for x in (q, k, v, relative, sink))
     acc_dtype = torch.float32 if projection.element_size() < 4 else projection.dtype
     dw = torch.zeros_like(projection, dtype=acc_dtype) if need_projection else None

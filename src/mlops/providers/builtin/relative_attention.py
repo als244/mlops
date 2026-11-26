@@ -41,8 +41,7 @@ def relative_gqa_query_blocks(
     chunk_size: int,
 ) -> torch.Tensor:
     """Keep all visible keys for each query, including earlier query blocks."""
-    if chunk_size <= 0 or window < 0:
-        raise ValueError("query block size must be positive and window nonnegative")
+    _validate(q, k, v, profile, sink, positions, window, chunk_size)
     copies = q.shape[1] // k.shape[1]
     keys = k.repeat_interleave(copies, 1)
     values = v.repeat_interleave(copies, 1)
@@ -63,6 +62,7 @@ def relative_gqa_query_blocks(
 
 @relative_gqa_query_blocks.register_fake
 def _fake(q, k, v, profile, sink, positions, window, chunk_size):
+    _validate(q, k, v, profile, sink, positions, window, chunk_size)
     return q.new_empty(q.shape)
 
 
@@ -231,7 +231,9 @@ def _fused_supported(q):
     )
 
 
-def _validate(q, k, v, profile, sink, positions, window):
+def _validate(q, k, v, profile, sink, positions, window, chunk_size=None):
+    if chunk_size is not None and chunk_size <= 0:
+        raise ValueError("query block size must be positive")
     if q.ndim != 4 or k.ndim != 4:
         raise ValueError("expected [batch, heads, tokens, width] attention inputs")
     batch, heads, tokens, width = q.shape
@@ -284,6 +286,7 @@ def relative_gqa_fused(
 
 @relative_gqa_fused.register_fake
 def _fused_fake(q, k, v, profile, sink, positions, window):
+    _validate(q, k, v, profile, sink, positions, window)
     return q.new_empty(q.shape)
 
 
