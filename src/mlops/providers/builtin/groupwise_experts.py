@@ -208,9 +208,16 @@ def _mx_dgrad(
         from ...kernels.groupwise_experts import grouped_product, prequantized_dgrad
 
         # Reuse each stochastic transposed block across the expert's row tiles.
-        # Small batches avoid the temporary BF16 bank and its preparation cost.
+        # Small batches round inside the product to avoid preparing a full bank.
         if grad.shape[0] >= 64 * payload.shape[0]:
-            return prequantized_dgrad(grad, payload, scales, offsets, factor, seed)
+            block_scaled = (
+                grad.dtype == torch.bfloat16
+                and grad.shape[1] % 32 == 0
+                and torch.cuda.get_device_capability(grad.device) == (12, 0)
+            )
+            return prequantized_dgrad(
+                grad, payload, scales, offsets, factor, seed, block_scaled=block_scaled
+            )
         return grouped_product(grad, payload, scales, offsets, factor, True, seed=seed)
     from ...microscaling import mxfp8
 

@@ -322,3 +322,57 @@ def test_large_ragged_expert_dgrad_reuses_the_same_stochastic_draw(fp4, monkeypa
             patch.setattr(groupwise_experts, "_DGRAD_CHUNK_ROWS", 101)
             chunked = _mx_dgrad(grad, payload, scales, offsets, factor, seed)
         assert torch.equal(actual, chunked)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="native block-scaled DGRAD is selected on SM120",
+)
+def test_stochastic_transpose_packing_preserves_values_and_seed(fp4):
+    from mlops.kernels.groupwise_experts import _dgrad_bank, prequantized_dgrad
+    from mlops.microscaling import power_of_two
+
+    torch.manual_seed(4356)
+    experts, k, n = 3, 96, 160
+    rows = 257
+    offsets = torch.tensor([0, 13, 13, rows], device="cuda", dtype=torch.int32)
+    grad = torch.zeros(rows, k, device="cuda", dtype=torch.bfloat16)
+    row = torch.arange(rows, device="cuda")
+    column = row % k
+    # Each row selects one signed, power-of-two-scaled weight exactly. This
+    # checks the packed GEMM's orientation, routing and exponents independently
+    # of the accumulation order a particular matrix instruction uses.
+    grad[row, column] = torch.where(row % 2 == 0, 2.0, -0.5).to(grad.dtype)
+    expert = torch.bucketize(row, offsets[1:], right=True)
+    if fp4:
+        payload = torch.randint(
+            256, (experts, k, n // 2), device="cuda", dtype=torch.uint8
+        )
+        scales = torch.rand(experts, k, n // 16, device="cuda").to(torch.float8_e4m3fn)
+        factor = torch.rand(experts, device="cuda")
+    else:
+        payload = torch.randn(experts, k, n, device="cuda").to(torch.float8_e4m3fn)
+        scales = torch.randint(
+            119, 129, (experts, k, n // 32), device="cuda", dtype=torch.uint8
+        )
+        factor = None
+    # An all-zero block and partial K/N tiles exercise the scale and store masks.
+    payload[:, :32, :16] = 0
+    draws = []
+    for seed in (19, 83):
+        args = grad, payload, scales, factor, torch.tensor(seed, device="cuda")
+        ordinary, _ = _dgrad_bank(*args, False)
+        codes, exponents = _dgrad_bank(*args, True)
+        unpacked = codes.float().unflatten(-1, (-1, 32)) * power_of_two(
+            exponents
+        ).unsqueeze(-1)
+        assert torch.equal(unpacked.flatten(-2).transpose(1, 2), ordinary)
+        assert codes.nbytes + exponents.nbytes == ordinary.numel() * 33 // 32
+        actual = prequantized_dgrad(
+            grad, payload, scales, offsets, factor, args[-1], block_scaled=True
+        )
+        expected = ordinary[expert, column] * grad[row, column, None]
+        assert torch.equal(actual, expected)
+        draws.append(codes.view(torch.uint8))
+    assert not torch.equal(*draws)

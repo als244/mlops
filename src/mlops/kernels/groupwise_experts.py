@@ -5,7 +5,12 @@ import triton
 import triton.language as tl
 
 from .microscaling.blocks import _mxfp8_block
-from .microscaling.product import _power_of_two, _unpack_e2m1
+from .microscaling.product import (
+    _power_of_two,
+    _unpack_e2m1,
+    quantize_into,
+    scaled_grouped_mm_out,
+)
 from .moe_grouped_gemm import _tile_prefix, _tiles, grouped_mm_out
 
 _DECODE_WORKSPACE_BYTES = 128 << 20
@@ -28,7 +33,7 @@ def _e4m3(byte, HARDWARE: tl.constexpr):
 
 
 @triton.jit
-def _requantize_transpose(w, random):
+def _stochastic_transpose_block(w, random):
     # Each output column has a new 32-value block along the transposed K axis.
     _, exp = _mxfp8_block(tl.trans(w))
     scale = _power_of_two(exp)
@@ -40,7 +45,13 @@ def _requantize_transpose(w, random):
     units = z / ulp
     lower = tl.floor(units)
     q = (lower + (random < units - lower).to(tl.float32)) * ulp
-    return tl.where(w < 0, -q, q) * scale[None, :]
+    return tl.where(w < 0, -q, q), exp
+
+
+@triton.jit
+def _requantize_transpose(w, random):
+    q, exp = _stochastic_transpose_block(w, random)
+    return q * _power_of_two(exp)[None, :]
 
 
 @triton.jit
@@ -301,6 +312,7 @@ def _mxfp8_dgrad_weight(
     FP4: tl.constexpr,
     HARDWARE: tl.constexpr,
     BN: tl.constexpr,
+    PackedScales=None,
 ):
     expert = tl.program_id(2).to(tl.int64)
     k = tl.program_id(1) * 32 + tl.arange(0, 32)[:, None]
@@ -322,10 +334,20 @@ def _mxfp8_dgrad_weight(
     )
     # The random draw is attached to a weight coordinate in the original bank.
     index = expert * K * N + k.to(tl.int64) * N + n
-    rounded = _requantize_transpose(
+    q, exp = _stochastic_transpose_block(
         w, tl.rand(tl.load(Seed).to(tl.uint32), index.to(tl.uint32))
     )
-    tl.store(Out + index, rounded, valid)
+    if PackedScales is None:
+        tl.store(Out + index, q * _power_of_two(exp)[None, :], valid)
+    else:
+        # Store each transposed output feature's consecutive 32-value K blocks.
+        tl.store(Out + (expert * N + n) * K + k, q, valid)
+        column = tl.program_id(0) * BN + tl.arange(0, BN)
+        tl.store(
+            PackedScales + (expert * N + column) * (K // 32) + tl.program_id(1),
+            exp,
+            column < N,
+        )
 
 
 @triton.jit
@@ -338,11 +360,15 @@ def _mxfp8_dgrad_rows(X, Out, K: tl.constexpr, SX: tl.constexpr, BLOCK: tl.const
     tl.store(Out + row * K + col, tl.reshape(rounded, (BLOCK,)), col < K)
 
 
-def prequantized_dgrad(grad, payload, scales, offsets, factor, seed):
-    """Share the rounded weight bank across chunks of contiguous routed rows."""
+def _dgrad_bank(grad, payload, scales, factor, seed, block_scaled):
     experts, k, packed = payload.shape
     n = packed * (2 if factor is not None else 1)
-    weight = grad.new_empty((experts, k, n))
+    if block_scaled:
+        weight = grad.new_empty((experts, n, k), dtype=torch.float8_e4m3fn)
+        exponents = grad.new_empty((experts, n, k // 32), dtype=torch.uint8)
+    else:
+        weight = grad.new_empty((experts, k, n))
+        exponents = None
     _mxfp8_dgrad_weight[(triton.cdiv(n, 128), triton.cdiv(k, 32), experts)](
         payload.view(torch.uint8),
         scales.view(torch.uint8),
@@ -357,22 +383,58 @@ def prequantized_dgrad(grad, payload, scales, offsets, factor, seed):
         factor is not None,
         torch.cuda.get_device_capability(grad.device) >= (8, 9),
         128,
+        exponents,
     )
+    return weight, exponents
+
+
+def prequantized_dgrad(
+    grad, payload, scales, offsets, factor, seed, *, block_scaled=False
+):
+    """Reuse the stochastic bank and bound row scratch across expert boundaries."""
+    experts, k, packed = payload.shape
+    n = packed * (2 if factor is not None else 1)
+    weight, exponents = _dgrad_bank(grad, payload, scales, factor, seed, block_scaled)
     rows = grad.shape[0]
-    rounded = grad.new_empty((min(rows, _DGRAD_CHUNK_ROWS), k))
+    capacity = min(rows, _DGRAD_CHUNK_ROWS)
+    rounded = grad.new_empty((capacity, k), dtype=weight.dtype)
+    row_scales = (
+        grad.new_empty((capacity, k // 32), dtype=torch.uint8) if block_scaled else None
+    )
     output = grad.new_empty((rows, n))
-    tiles = _tiles(max(1, rows // experts), n, k, grad.dtype, grad.device)
+    rows_per_expert = max(1, rows // experts)
+    if block_scaled:
+        tiles = (64, 128, 128, 4) if rows_per_expert <= 64 else (128, 128, 128, 8)
+    else:
+        tiles = _tiles(rows_per_expert, n, k, grad.dtype, grad.device)
     for first in range(0, rows, _DGRAD_CHUNK_ROWS):
         count = min(rows - first, _DGRAD_CHUNK_ROWS)
         chunk = grad.narrow(0, first, count)
         scratch = rounded[:count]
-        _mxfp8_dgrad_rows[(count,)](
-            chunk, scratch, k, chunk.stride(), triton.next_power_of_2(k)
-        )
         # Clipping preserves empty experts and experts crossing a chunk boundary.
         bounds = offsets if count == rows else (offsets - first).clamp_(0, count)
-        prefix = _tile_prefix(bounds, tiles[0])
-        grouped_mm_out(
-            scratch, weight, bounds, output.narrow(0, first, count), prefix, tiles
-        )
+        destination = output.narrow(0, first, count)
+        if block_scaled:
+            scale_chunk = row_scales[:count]
+            quantize_into(chunk, scratch, scale_chunk, None, False)
+            scaled_grouped_mm_out(
+                scratch,
+                scale_chunk,
+                None,
+                weight,
+                exponents,
+                None,
+                None,
+                bounds,
+                destination,
+                True,
+                False,
+                tiles,
+            )
+        else:
+            _mxfp8_dgrad_rows[(count,)](
+                chunk, scratch, k, chunk.stride(), triton.next_power_of_2(k)
+            )
+            prefix = _tile_prefix(bounds, tiles[0])
+            grouped_mm_out(scratch, weight, bounds, destination, prefix, tiles)
     return output

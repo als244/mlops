@@ -74,23 +74,31 @@ def quantize(x, fp4, *, order=None, routed=None, top_k=1):
     )
     amax = x.new_empty((m if fp4 else 0,), dtype=torch.float32)
     if m:
-        _quantize[(m,)](
-            x,
-            payload,
-            scales,
-            amax,
-            k,
-            *x.stride(),
-            fp4,
-            torch.cuda.get_device_capability(x.device)[0] >= 10,
-            triton.next_power_of_2(k),
-            order,
-            routed,
-            top_k,
-            1 if order is None else order.stride(0),
-            enable_fp_fusion=False,
+        quantize_into(
+            x, payload, scales, amax, fp4, order=order, routed=routed, top_k=top_k
         )
     return payload, scales, amax
+
+
+def quantize_into(x, payload, scales, amax, fp4, *, order=None, routed=None, top_k=1):
+    """Encode sorted or gathered rows directly into caller-owned scratch."""
+    m, k = payload.shape[0], x.shape[1]
+    _quantize[(m,)](
+        x,
+        payload,
+        scales,
+        amax,
+        k,
+        *x.stride(),
+        fp4,
+        torch.cuda.get_device_capability(x.device)[0] >= 10,
+        triton.next_power_of_2(k),
+        order,
+        routed,
+        top_k,
+        1 if order is None else order.stride(0),
+        enable_fp_fusion=False,
+    )
 
 
 @triton.jit
@@ -275,38 +283,74 @@ def native_product(
     software_fp4 = fp4 and major == 9
     if fp4 and major < 9:
         raise ValueError("checkpoint NVFP4 expert GEMM requires Hopper or Blackwell")
-    k = x.shape[1]
     m = x.shape[0] if order is None else order.numel()
-    e, n = payload.shape[:2]
+    n = payload.shape[1]
     result = x.new_empty((m, n))
     if m:
         act, act_scale, amax = quantize(x, fp4, order=order, routed=routed, top_k=top_k)
         bm, bn, bk = 32, 64, 512 if fp4 and not software_fp4 else 128
-        prefix = _tile_prefix(offsets, bm)
-        grid = (triton.cdiv(m, bm) + e, triton.cdiv(n, bn))
-        _microscaled_expert_gemm[grid](
+        scaled_grouped_mm_out(
             act,
             act_scale,
             amax,
             payload,
             scales,
-            weight_amax if fp4 else amax,
-            denominator if fp4 else amax,
-            result,
+            weight_amax,
+            denominator,
             offsets,
-            prefix,
-            e,
-            n,
-            k,
-            fp4,
-            *payload.stride(),
-            *scales.stride(),
-            weight_amax.stride(0) if fp4 else 0,
-            bm,
-            bn,
-            bk,
+            result,
             block_scaled_mx,
             software_fp4,
-            num_stages=2,
+            (bm, bn, bk, 4),
         )
     return result
+
+
+def scaled_grouped_mm_out(
+    act,
+    act_scale,
+    amax,
+    payload,
+    scales,
+    weight_amax,
+    denominator,
+    offsets,
+    result,
+    block_scaled_mx,
+    software_fp4,
+    tiles,
+):
+    """Project already encoded rows into a contiguous output with the supplied bank."""
+    fp4 = weight_amax is not None
+    m, n = result.shape
+    e = payload.shape[0]
+    k = act.shape[1] * (2 if fp4 else 1)
+    bm, bn, bk, warps = tiles
+    prefix = _tile_prefix(offsets, bm)
+    grid = (triton.cdiv(m, bm) + e, triton.cdiv(n, bn))
+    _microscaled_expert_gemm[grid](
+        act,
+        act_scale,
+        amax,
+        payload,
+        scales,
+        weight_amax if fp4 else amax,
+        denominator if fp4 else amax,
+        result,
+        offsets,
+        prefix,
+        e,
+        n,
+        k,
+        fp4,
+        *payload.stride(),
+        *scales.stride(),
+        weight_amax.stride(0) if fp4 else 0,
+        bm,
+        bn,
+        bk,
+        block_scaled_mx,
+        software_fp4,
+        num_stages=2,
+        num_warps=warps,
+    )
