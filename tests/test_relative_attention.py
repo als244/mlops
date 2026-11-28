@@ -127,6 +127,49 @@ def test_fused_learned_sink_bias_and_packed_tail(window):
     assert torch.equal(actual[:, :, 113:], other[:, :, 113:])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_tile_bounds_include_a_later_query_with_a_longer_lookback():
+    torch.manual_seed(218)
+    tokens = 257
+
+    def operand(heads, width):
+        return torch.randn(
+            2,
+            heads,
+            tokens,
+            width,
+            device="cuda",
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+
+    inputs = (
+        operand(4, 32),
+        operand(2, 32),
+        operand(2, 32),
+        operand(4, 67),
+        operand(4, 1),
+    )
+    # Query 237 reaches back into the first tile after several resets.
+    # The negative positions in the other batch row see only the sink.
+    positions = torch.zeros(2, 2 * tokens, dtype=torch.int64, device="cuda")[:, ::2]
+    positions[0] = torch.arange(tokens, device="cuda") % 64
+    positions[0, 237] = torch.iinfo(torch.int64).max
+    positions[1] = torch.arange(tokens, device="cuda") % 41
+    positions[1, 64:97] = torch.iinfo(torch.int64).min
+    actual = relative_gqa_fused(*inputs, positions, 0)
+    expected = dense_relative_attention(*inputs, positions, 0)
+    grad = torch.randn_like(actual)
+    grad[0, :, :237] = 0
+    grad[0, :, 238:] = 0
+    for observed, reference in zip(
+        (actual, *torch.autograd.grad(actual, inputs, grad)),
+        (expected, *torch.autograd.grad(expected, inputs, grad)),
+        strict=True,
+    ):
+        torch.testing.assert_close(observed, reference, rtol=0.003, atol=0.002)
+
+
 @pytest.mark.parametrize(
     "device",
     [

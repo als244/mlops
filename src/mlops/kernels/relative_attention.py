@@ -50,10 +50,13 @@ def _scores(
 
 
 @triton.jit
-def _visible_start(row_tile, BQ: tl.constexpr, BK: tl.constexpr, W: tl.constexpr):
+def _visible_start(qi, position, BK: tl.constexpr, W: tl.constexpr):
+    # A query at i can use keys starting at i - position[i]. Take the union
+    # over the tile so a document boundary may fall anywhere inside it.
+    lookback = tl.minimum(tl.maximum(position, 0), qi).to(tl.int32)
     if W:
-        return tl.maximum(0, (row_tile * BQ + 1 - W) // BK * BK)
-    return 0
+        lookback = tl.minimum(lookback, W - 1)
+    return tl.min(qi - lookback, 0) // BK * BK
 
 
 @triton.jit
@@ -66,6 +69,7 @@ def _relative_row_stats(
     Pos,
     Grad,
     Stats,
+    KeyEnds,
     sq: tl.constexpr,
     sk: tl.constexpr,
     sv: tl.constexpr,
@@ -99,7 +103,16 @@ def _relative_row_stats(
     if BACKWARD:
         grad = _matrix(_base(Grad, batch, head, sg), qi, d, sg, T)
         value = _base(V, batch, kh, sv)
-    start = _visible_start(tile, BQ, BK, W)
+    start = _visible_start(qi, pos, BK, W)
+    if BACKWARD:
+        # A prefix maximum over key tiles gives the last possible query for
+        # each K/V gradient, including when several documents share a tile.
+        tl.atomic_max(
+            KeyEnds + batch * tl.cdiv(T, BK) + start // BK,
+            tl.minimum(T, (tile + 1) * BQ),
+            mask=head == 0,
+            sem="relaxed",
+        )
     for left in range(start, tl.minimum(T, (tile + 1) * BQ), BK):
         ki = left + tl.arange(0, BK)
         k = _matrix(key, ki, d, sk, T)
@@ -175,7 +188,7 @@ def _relative_rows(
         tl.store(DS + row, -delta * tl.exp(sink - maximum) * inv, qi < T)
         grad = _matrix(_base(Grad, batch, head, sg), qi, d, sg, T)
     result = tl.full((BQ, D), 0, tl.float32)
-    start = _visible_start(tile, BQ, BK, W)
+    start = _visible_start(qi, pos, BK, W)
     for left in range(start, tl.minimum(T, (tile + 1) * BQ), BK):
         ki = left + tl.arange(0, BK)
         k = _matrix(key, ki, d, sk, T)
@@ -208,6 +221,7 @@ def _relative_kv_grad(
     Pos,
     Grad,
     Stats,
+    KeyEnds,
     DK,
     DV,
     sq: tl.constexpr,
@@ -238,7 +252,9 @@ def _relative_kv_grad(
     )
     dk, dv = tl.full((BK, D), 0, tl.float32), tl.full((BK, D), 0, tl.float32)
     start = tile * BK // BQ * BQ
-    end = tl.minimum(T, (tile + 1) * BK + W - 1) if W else T
+    end = tl.load(KeyEnds + batch * tl.cdiv(T, BK) + tile)
+    if W:
+        end = tl.minimum(end, (tile + 1) * BK + W - 1)
     for first in range(start, end, BQ):
         qi = first + tl.arange(0, BQ)
         q = _matrix(query, qi, d, sq, T)
@@ -296,9 +312,16 @@ def attention(
             else profile.new_zeros(profile.shape)
         )
     ds = sink.new_empty(sink.shape) if backward else result
+    key_ends = (
+        torch.zeros(
+            (batch, triton.cdiv(tokens, kblock)), device=q.device, dtype=torch.int32
+        )
+        if backward
+        else None
+    )
     args = (q, k, v, profile, sink, positions, source, stats)
     _relative_row_stats[grid](
-        *args, *strides, *geometry, backward, qblock, kblock, num_warps=4
+        *args, key_ends, *strides, *geometry, backward, qblock, kblock, num_warps=4
     )
     _relative_rows[grid](
         *args,
@@ -315,6 +338,7 @@ def attention(
     )
     if not backward:
         return result
+    key_ends = key_ends.cummax(dim=1).values
     dk, dv = torch.empty_like(result), torch.empty_like(result)
     kv_grid = (triton.cdiv(tokens, kblock), heads, batch)
     _relative_kv_grad[kv_grid](
@@ -325,6 +349,7 @@ def attention(
         positions,
         grad,
         stats,
+        key_ends,
         dk,
         dv,
         q.stride(),

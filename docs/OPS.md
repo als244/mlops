@@ -892,7 +892,7 @@ These operators take Q `[B,H,T,D]`, K and V `[B,G,T,D]` with `H % G == 0`, a rel
 
 | Operation | Execution |
 | --- | --- |
-| `mlops.relative_attention.relative_gqa_fused` | Streams score tiles on SM80+ for BF16 or FP16 and head widths 16, 32, 64 or 128. Other supported inputs use 128-row query blocks. |
+| `mlops.relative_attention.relative_gqa_fused` | Streams score tiles on SM80+ for BF16 or FP16 and head widths 16, 32, 64 or 128. Forward and backward skip tiles outside the packed documents' visible ranges. Tiles that straddle a boundary apply the per-token mask. Other supported inputs use 128-row query blocks. |
 | `mlops.relative_attention.relative_gqa_query_blocks` | Uses PyTorch matrix products with an explicit positive query chunk size. Each block sees every allowed key. |
 | `mlops.projected_relative_attention.projected_relative_gqa` | Takes relative features and a projection matrix in place of the profile. Builds profiles for a chosen number of K/V heads at a time and replays each slice in backward. |
 
