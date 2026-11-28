@@ -50,6 +50,12 @@ def test_checkpoint_provider_selects_by_device_and_format(monkeypatch):
         assert selected == (
             None if expected is None else f"builtin.{operation}.{expected}"
         )
+        assert groupwise_experts.checkpoint_cuda_available(
+            activation.device, payload.dtype, allow_software_fp4=False
+        ) == (cc >= (10, 0))
+        assert groupwise_experts.checkpoint_cuda_available(
+            activation.device, torch.float8_e4m3fn, allow_software_fp4=False
+        ) == (cc >= (8, 9))
     with use_implementation(operation, f"builtin.{operation}.sm120_block_scaled"):
         assert explain_implementation(operation, activation, payload).selected.endswith(
             ".sm120_block_scaled"

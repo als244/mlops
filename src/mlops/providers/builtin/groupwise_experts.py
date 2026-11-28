@@ -11,13 +11,13 @@ from ...dispatch.logical_costs import expert_projection_flops
 _TRITON_AVAILABLE = find_spec("triton") is not None
 
 
-def checkpoint_cuda_available(device, payload_dtype):
-    """Whether the CUDA backend implements this bank's checkpoint arithmetic."""
+def checkpoint_cuda_available(device, payload_dtype, *, allow_software_fp4=True):
+    """Whether CUDA supports this recipe, optionally excluding emulated FP4 GEMMs."""
     if device.type != "cuda" or not _TRITON_AVAILABLE:
         return False
     capability = torch.cuda.get_device_capability(device)
     if payload_dtype == torch.uint8:
-        return capability >= (9, 0)
+        return capability >= ((9, 0) if allow_software_fp4 else (10, 0))
     return payload_dtype == torch.float8_e4m3fn and capability >= (8, 9)
 
 
