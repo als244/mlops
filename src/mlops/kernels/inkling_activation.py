@@ -107,8 +107,12 @@ def _routed_softcapped_swiglu(
     GC: tl.constexpr,
     UC: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE_INDEX: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    block = tl.program_id(0)
+    if WIDE_INDEX:
+        block = block.to(tl.int64)
+    i = block * BLOCK + tl.arange(0, BLOCK)
     gate = tl.load(GU + 2 * i, i < N, other=0).to(tl.float32)
     up = tl.load(GU + 2 * i + 1, i < N, other=0).to(tl.float32)
     gamma = tl.load(Gamma + i // D, i < N, other=0).to(tl.float32)
@@ -131,6 +135,7 @@ def routed_activation(gu, gamma, gc, uc):
             gc,
             uc,
             512,
+            gu.numel() > 2**31,
             enable_fp_fusion=False,
         )
     return out

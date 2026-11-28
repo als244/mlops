@@ -181,6 +181,24 @@ def test_interleaved_softcap(dtype):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_routed_softcap_addresses_past_signed_32_bit_input_offset():
+    if torch.cuda.mem_get_info()[0] < 8 << 30:
+        pytest.skip("the full-size BF16 input and output need 6.75 GiB")
+    rows, width = 131072 * 8, 1152
+    gu = torch.zeros((rows, 2 * width), device="cuda", dtype=torch.bfloat16)
+    gamma = torch.ones((rows, 1), device="cuda")
+    probes = torch.tensor([0, 2**30 - 1, 2**30, rows * width - 1], device="cuda")
+    gate = torch.tensor([1.0, 2.0, -2.0, -1.0], device="cuda", dtype=gu.dtype)
+    up = torch.tensor([-1.0, 3.0, 1.0, 2.0], device="cuda", dtype=gu.dtype)
+    gu.flatten()[2 * probes] = gate
+    gu.flatten()[2 * probes + 1] = up
+    actual = routed_softcapped_swiglu(gu, gamma, 4.0, 25.0).flatten()[probes]
+    expected = 4 * (gate.float() / 4).tanh() * gate.float().sigmoid()
+    expected *= 25 * (up.float() / 25).tanh()
+    torch.testing.assert_close(actual, expected.to(gu.dtype), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_attention_output_gate(dtype):
     torch.manual_seed(42)
