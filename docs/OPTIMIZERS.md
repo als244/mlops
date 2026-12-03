@@ -48,6 +48,14 @@ AdamW(
 supported. `foreach` and `fused` are accepted as source/state-dict metadata;
 choosing this class already selects the mlops implementation.
 
+A training runtime can call `step(gradient_scale=scale, compute_weights=copies)`.
+`scale` is a scalar FP32 CPU tensor. `copies` maps each master parameter to
+its compute weight. With FP32 gradients and masters, the `fused_adamw` kernel
+scales each gradient, updates the master and moments, and writes the rounded
+dense compute weight in one launch per parameter with a host step counter.
+The scale can change between calls. A zero learning rate preserves the master
+and moments and refreshes any requested compute copy from its master.
+
 ### Settings a step can change
 
 `lr`, `betas`, `eps` and `weight_decay` are each accepted as a plain number or

@@ -44,7 +44,7 @@ if triton is not None:
         return value.to(dtype)
 
     @triton.jit(do_not_specialize=["step"])
-    def _adamw_torch_kernel(
+    def fused_adamw(
         parameter,
         master_parameter,
         gradient,
@@ -66,6 +66,7 @@ if triton is not None:
         weight_decay,
         decay_factor,
         salt,
+        FUSE_SCALE_AND_COPY: tl.constexpr,
         HOST_STEP: tl.constexpr,
         MAXIMIZE: tl.constexpr,
         PARAMETER_STOCHASTIC: tl.constexpr,
@@ -75,7 +76,11 @@ if triton is not None:
         offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < size
         gradient_f32 = tl.load(gradient + offsets, mask=mask, other=0).to(tl.float32)
-        gradient_f32 *= gradient_scale
+        if FUSE_SCALE_AND_COPY:
+            # Match the FP32 store of a separate gradient multiply before AdamW.
+            gradient_f32 = libdevice.mul_rn(gradient_f32, gradient_scale)
+        else:
+            gradient_f32 *= gradient_scale
         if MAXIMIZE:
             gradient_f32 = -gradient_f32
         old_mean = tl.load(exp_avg + offsets, mask=mask, other=0)
@@ -83,7 +88,10 @@ if triton is not None:
         old_master = tl.load(master_parameter + offsets, mask=mask, other=0)
         # Keep compute weights independently: their stored rounding need not
         # equal a fresh cast of the master. Load before any aliased stores.
-        old_parameter = tl.load(parameter + offsets, mask=mask, other=0)
+        if FUSE_SCALE_AND_COPY:
+            old_parameter = old_master.to(out_parameter.dtype.element_ty)
+        else:
+            old_parameter = tl.load(parameter + offsets, mask=mask, other=0)
         mean = old_mean.to(tl.float32)
         variance = old_variance.to(tl.float32)
         master_f32 = old_master.to(tl.float32)
@@ -211,6 +219,7 @@ if triton is not None:
         weight_decay,
         decay_factor,
         salt,
+        FUSE_SCALE_AND_COPY: tl.constexpr,
         HOST_STEP: tl.constexpr,
         MAXIMIZE: tl.constexpr,
         PARAMETER_STOCHASTIC: tl.constexpr,
@@ -220,7 +229,11 @@ if triton is not None:
         offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < size
         gradient_f32 = tl.load(gradient + offsets, mask=mask, other=0).to(tl.float32)
-        gradient_f32 *= gradient_scale
+        if FUSE_SCALE_AND_COPY:
+            # Match the FP32 store of a separate gradient multiply before AdamW.
+            gradient_f32 = libdevice.mul_rn(gradient_f32, gradient_scale)
+        else:
+            gradient_f32 *= gradient_scale
         if MAXIMIZE:
             gradient_f32 = -gradient_f32
         old_mean = tl.load(exp_avg + offsets, mask=mask, other=0)
@@ -228,7 +241,10 @@ if triton is not None:
         old_master = tl.load(master_parameter + offsets, mask=mask, other=0)
         # Keep compute weights independently: their stored rounding need not
         # equal a fresh cast of the master. Load before any aliased stores.
-        old_parameter = tl.load(parameter + offsets, mask=mask, other=0)
+        if FUSE_SCALE_AND_COPY:
+            old_parameter = old_master.to(out_parameter.dtype.element_ty)
+        else:
+            old_parameter = tl.load(parameter + offsets, mask=mask, other=0)
         mean = old_mean.to(tl.float32)
         variance = old_variance.to(tl.float32)
         master_f32 = old_master.to(tl.float32)
@@ -353,6 +369,7 @@ def _adamw_master_out_raw(
     parameter_stochastic: bool = False,
     opt_state_stochastic: bool = False,
     rounding_salt: int = 0,
+    fuse_scale_and_copy: bool = False,
     out: tuple[
         torch.Tensor,
         torch.Tensor,
@@ -416,6 +433,7 @@ def _adamw_master_out_raw(
         float(weight_decay),
         float(1.0 - lr * weight_decay),
         int(rounding_salt),
+        FUSE_SCALE_AND_COPY=fuse_scale_and_copy,
         HOST_STEP=host_step,
         MAXIMIZE=bool(maximize),
         PARAMETER_STOCHASTIC=bool(parameter_stochastic),
@@ -448,6 +466,7 @@ def adamw_master_out_raw(
     parameter_stochastic: bool = False,
     opt_state_stochastic: bool = False,
     rounding_salt: int = 0,
+    fuse_scale_and_copy: bool = False,
     out: tuple[
         torch.Tensor,
         torch.Tensor,
@@ -464,7 +483,7 @@ def adamw_master_out_raw(
         exp_avg,
         exp_avg_sq,
         step,
-        kernel=_adamw_torch_kernel,
+        kernel=fused_adamw,
         gradient_scale=gradient_scale,
         lr=lr,
         betas=betas,
@@ -474,6 +493,7 @@ def adamw_master_out_raw(
         parameter_stochastic=parameter_stochastic,
         opt_state_stochastic=opt_state_stochastic,
         rounding_salt=rounding_salt,
+        fuse_scale_and_copy=fuse_scale_and_copy,
         out=out,
     )
 

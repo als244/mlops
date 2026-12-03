@@ -32,6 +32,7 @@ from mlops.providers.builtin.adamw import (
     _master_out_op,
     _out_op,
 )
+from mlops.providers.builtin.fused_adamw import fused_adamw_
 from mlops.providers.builtin.l2_clip import _clip_vector_norm, l2_clip_scale
 from mlops.relative_attention import relative_gqa_fused, relative_gqa_query_blocks
 
@@ -234,6 +235,7 @@ AUXILIARY_OPERATORS = {
     "adamw": _functional_op,
     "adamw_out": _out_op,
     "adamw_": _in_place_op,
+    "fused_adamw_": fused_adamw_,
     "master_adamw": _master_functional_op,
     "master_adamw_out": _master_out_op,
     "master_adamw_": _master_in_place_op,

@@ -11,6 +11,7 @@ from importlib import import_module
 from .providers import ensure_implementations_registered
 
 _OPERATOR_MODULES = (
+    "mlops.providers.builtin.fused_adamw",
     "mlops.providers.builtin.attention_residual",
     "mlops.providers.builtin.relative_attention",
     "mlops.providers.builtin.projected_relative_attention",

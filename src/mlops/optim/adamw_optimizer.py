@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
 
 from ..providers.builtin.adamw import Rounding, adamw_
+from ..providers.builtin.fused_adamw import fused_adamw_
 from ._adamw_common import (
     DTypePolicy,
     hold_settings_on_host,
@@ -142,14 +143,28 @@ class AdamW(torch.optim.Optimizer):
         state["exp_avg_sq"] = torch.zeros_like(parameter, dtype=opt_state_dtype)
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(
+        self,
+        closure=None,
+        *,
+        gradient_scale: torch.Tensor | None = None,
+        compute_weights: Mapping[torch.Tensor, torch.Tensor] | None = None,
+    ):
         """Execute local AdamW, leaving tensor state unchanged when ``lr=0``.
 
         Zero LR still launches the update kernels. Missing state is initialized
         to zeros on first use; initialized moments and counters never advance.
-        The closure, if supplied, retains its ordinary caller-defined effects.
+        A scalar FP32 CPU gradient_scale is applied before the optimizer's
+        precision cast. compute_weights maps master parameters to dense model
+        weights which receive the updated master, including when lr is zero.
         """
         loss = None
+        if gradient_scale is not None and (
+            gradient_scale.device.type != "cpu"
+            or gradient_scale.ndim != 0
+            or gradient_scale.dtype != torch.float32
+        ):
+            raise ValueError("gradient_scale must be a scalar FP32 CPU tensor")
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
@@ -170,10 +185,20 @@ class AdamW(torch.optim.Optimizer):
                 if gradient is None:
                     continue
                 if gradient.is_sparse:
-                    raise RuntimeError("mlops.optim.AdamW does not support sparse gradients")
+                    raise RuntimeError(
+                        "mlops.optim.AdamW does not support sparse gradients"
+                    )
                 expected_gradient_dtype = resolve_dtype(
                     group["gradient_dtype"], parameter
                 )
+                scale = gradient_scale
+                if scale is not None and (
+                    gradient.dtype != torch.float32
+                    or expected_gradient_dtype != torch.float32
+                ):
+                    # Preserve the multiply's rounding before the optimizer's cast.
+                    gradient = gradient * scale
+                    scale = None
                 update_gradient = (
                     gradient
                     if gradient.dtype == expected_gradient_dtype
@@ -182,26 +207,54 @@ class AdamW(torch.optim.Optimizer):
                 state = self.state[parameter]
                 if not state:
                     self._initialize_parameter_state(parameter, group, state)
-                common = {
-                    "lr": group["lr"],
-                    "betas": tuple(group["betas"]),
-                    "eps": group["eps"],
-                    "weight_decay": group["weight_decay"],
-                    "maximize": bool(group["maximize"]),
-                    "parameter_rounding": group["parameter_rounding"],
-                    "opt_state_rounding": group["opt_state_rounding"],
-                    "rounding_salt": salt,
-                }
-                adamw_(
-                    parameter,
-                    update_gradient,
-                    state["exp_avg"],
-                    state["exp_avg_sq"],
-                    state["step"],
-                    **common,
+                weight = compute_weights.get(parameter) if compute_weights else None
+                dense_output = weight is not None and (
+                    weight.shape == parameter.shape
+                    and weight.is_contiguous()
+                    and weight.device == parameter.device
+                    and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
                 )
+                if dense_output or scale is not None:
+                    fused_adamw_(
+                        parameter,
+                        update_gradient,
+                        state["exp_avg"],
+                        state["exp_avg_sq"],
+                        state["step"],
+                        weight if dense_output else None,
+                        scale,
+                        group["lr"],
+                        *group["betas"],
+                        group["eps"],
+                        group["weight_decay"],
+                        group["maximize"],
+                        group["parameter_rounding"] == "stochastic",
+                        group["opt_state_rounding"] == "stochastic",
+                        salt,
+                    )
+                else:
+                    adamw_(
+                        parameter,
+                        update_gradient,
+                        state["exp_avg"],
+                        state["exp_avg_sq"],
+                        state["step"],
+                        lr=group["lr"],
+                        betas=tuple(group["betas"]),
+                        eps=group["eps"],
+                        weight_decay=group["weight_decay"],
+                        maximize=group["maximize"],
+                        parameter_rounding=group["parameter_rounding"],
+                        opt_state_rounding=group["opt_state_rounding"],
+                        rounding_salt=salt,
+                    )
+                if weight is not None and not dense_output:
+                    weight.copy_(parameter)
 
         return loss
+
+    # Consumers which export step() can supply its live scale and dense outputs.
+    step.supports_step_inputs = True
 
     def load_state_dict(self, state_dict):
         """Restore state using the independently configured moment dtype."""
