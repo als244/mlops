@@ -16,6 +16,19 @@ _BLOCK = 1024
 _ROWS_PER_PROGRAM = 64
 
 
+def rms_norm_tile_rows(width: int) -> int:
+    """Rows that fit an 8192-element forward tile, or zero for a wide row.
+
+    The backward tile covers twice as many rows to amortize its gain reduction.
+    Leave wide rows to the streaming kernel when fewer than eight fit in a tile.
+    """
+    if width <= 0:
+        return 0
+    columns = 1 << (width - 1).bit_length()
+    rows = min(32, 8192 // columns)
+    return rows if rows >= 8 else 0
+
+
 if triton is not None:
 
     @triton.jit
@@ -64,7 +77,7 @@ if triton is not None:
             tl.store(out + start + lane[None, :], y, row[:, None] < T)
 
     @triton.jit
-    def _forward_kernel(
+    def fwd_rms_norm(
         x_ptr,
         weight_ptr,
         output_ptr,
@@ -115,7 +128,7 @@ if triton is not None:
             )
 
     @triton.jit
-    def _backward_kernel(
+    def bwd_rms_norm(
         grad_ptr,
         x_ptr,
         rstd_ptr,
@@ -306,7 +319,24 @@ def rms_norm_forward_triton(
     rows = x.numel() // width
     output = torch.empty_like(x)
     rstd = torch.empty(rows, dtype=torch.float32, device=x.device)
-    _forward_kernel[(rows,)](
+    tile_rows = rms_norm_tile_rows(width)
+    if tile_rows:
+        from . import short_rms_norm
+
+        short_rms_norm.fwd_rms_norm_head[(triton.cdiv(rows, tile_rows),)](
+            x,
+            weight,
+            output,
+            rstd,
+            rows,
+            float(eps),
+            width,
+            bool(zero_centered),
+            tile_rows,
+            num_warps=4,
+        )
+        return output, rstd
+    fwd_rms_norm[(rows,)](
         x,
         weight,
         output,
@@ -338,9 +368,29 @@ def rms_norm_backward_triton(
     width = x.shape[-1]
     rows = x.numel() // width
     grad_x = torch.empty_like(x)
-    programs = triton.cdiv(rows, _ROWS_PER_PROGRAM)
+    tile_rows = 2 * rms_norm_tile_rows(width)
+    programs = triton.cdiv(rows, tile_rows or _ROWS_PER_PROGRAM)
+    output_dtype = weight.dtype if grad_weight_dtype is None else grad_weight_dtype
+    if tile_rows:
+        from . import short_rms_norm
+
+        partials = torch.empty((programs, width), dtype=torch.float32, device=x.device)
+        short_rms_norm.bwd_rms_norm_head[(programs,)](
+            grad_output,
+            x,
+            weight,
+            rstd,
+            grad_x,
+            partials,
+            rows,
+            width,
+            bool(zero_centered),
+            tile_rows,
+            num_warps=4,
+        )
+        return grad_x, partials.sum(0).to(output_dtype)
     partials = torch.zeros((programs, width), dtype=torch.float32, device=x.device)
-    _backward_kernel[(programs,)](
+    bwd_rms_norm[(programs,)](
         grad_output,
         x,
         rstd,
@@ -354,7 +404,6 @@ def rms_norm_backward_triton(
         ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
         BLOCK=_BLOCK,
     )
-    output_dtype = weight.dtype if grad_weight_dtype is None else grad_weight_dtype
     return grad_x, partials.sum(0).to(output_dtype)
 
 

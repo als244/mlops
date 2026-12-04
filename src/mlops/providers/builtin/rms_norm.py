@@ -11,6 +11,7 @@ from ...dispatch.registry import Implementation, SupportResult, register_impleme
 from ...kernels.rms_norm import (
     rms_norm_backward_triton,
     rms_norm_forward_triton,
+    rms_norm_tile_rows,
     rms_norm_triton_available,
 )
 
@@ -35,10 +36,30 @@ def _estimate(x, weight, _eps=1e-5, *, entrypoint, **_kwargs) -> CostHints:
     width = x.shape[-1]
     activation_bytes = elements * x.element_size()
     weight_bytes = weight.numel() * weight.element_size()
-    layout_workspace = (
-        (0 if x.is_contiguous() else x.numel() * x.element_size())
-        + (0 if weight.is_contiguous() else weight.numel() * weight.element_size())
+    layout_workspace = (0 if x.is_contiguous() else x.numel() * x.element_size()) + (
+        0 if weight.is_contiguous() else weight.numel() * weight.element_size()
     )
+    forward = entrypoint == "forward"
+    tile_rows = rms_norm_tile_rows(width) * (1 if forward else 2)
+    if tile_rows:
+        tiles = (rows + tile_rows - 1) // tile_rows
+        partial_bytes = 0 if forward else tiles * width * 4
+        return CostHints(
+            implementation_flops=(5 * elements + 3 * rows)
+            if forward
+            else (10 * elements + rows),
+            implementation_bytes_accessed=(
+                (2 if forward else 3) * activation_bytes
+                + 4 * rows
+                + tiles * weight_bytes
+                + 2 * partial_bytes
+                + (0 if forward else 4 * width)
+            ),
+            workspace_bytes=layout_workspace + partial_bytes,
+            notes=(
+                "Tiled last-axis RMSNorm; bytes count source-level traffic including gain partials.",
+            ),
+        )
     if entrypoint == "forward":
         return CostHints(
             implementation_flops=5 * elements + 3 * rows,

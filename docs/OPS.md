@@ -319,6 +319,8 @@ dimension. Backend shape errors are raised for incompatible inputs.
 
 `builtin.rms_norm.triton` (default) or `native_torch.rms_norm`.
 
+The Triton implementation processes multiple rows per block when several rows fit in a tile. This covers learned Q/K normalization with a feature gain shared across heads. Each backward block writes one FP32 partial gain gradient for the final reduction. Both standard and zero-centered gains use this path.
+
 **Example**
 
 ```python
