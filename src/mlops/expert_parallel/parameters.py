@@ -115,3 +115,14 @@ class BF16ComputeWeight(torch.Tensor):
             f"{func} does not define a BF16 compute-weight operation; "
             "use the explicit component contract or dequantize for diagnostics"
         )
+
+
+def dispatch_bf16_storage(cls, func, types, args, kwargs):
+    """Pass BF16 storage to an operator while preserving its logical autograd boundary."""
+    return func(
+        *(
+            value._data if isinstance(value, BF16ComputeWeight) else value
+            for value in args
+        ),
+        **kwargs,
+    )

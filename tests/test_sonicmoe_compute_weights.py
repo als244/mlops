@@ -77,3 +77,23 @@ def test_bf16_router_storage_preserves_fp32_logit_and_parameter_gradient():
     torch.testing.assert_close(w.grad, dy.t() @ x.detach().float())
     assert w.grad.dtype == torch.float32 and w._data.dtype == torch.bfloat16
     torch.testing.assert_close(x.grad, (dy @ w._data.float()).bfloat16())
+
+
+def test_composed_up_projection_keeps_fp32_gradients_for_bf16_compute_weights():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from mlops.providers.sonicmoe import moe_composed
+
+    with FakeTensorMode():
+        hidden = torch.empty(16, 64, dtype=torch.bfloat16, requires_grad=True)
+        router = torch.empty(8, 64, requires_grad=True)
+        w13, w2 = parameter((8, 80, 64)), parameter((8, 64, 40))
+        output, *_ = moe_composed.apply(
+            hidden, hidden, router, w13, w2, top_k=2, routing_mode="softmax_then_topk"
+        )
+        assert output.dtype == torch.bfloat16
+        dw13, dw2 = torch.autograd.grad(output.sum(), (w13, w2))
+        for grad, weight in ((dw13, w13), (dw2, w2)):
+            assert grad.shape == weight.shape
+            assert grad.dtype == torch.float32
+            assert weight._data.dtype == torch.bfloat16

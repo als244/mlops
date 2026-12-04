@@ -287,3 +287,69 @@ def test_concentrated_routes_leave_empty_expert_gradients_zero(
     assert int(counts.sum()) == ROWS * TOP_K
     for gradient in actual[-2:]:
         assert int(torch.count_nonzero(gradient[counts == 0])) == 0
+
+
+@pytest.mark.gpu
+@hopper
+@pytest.mark.parametrize("swiglu_limit", [None, LIMIT])
+def test_composed_forward_consumes_fused_swiglu(monkeypatch, swiglu_limit):
+    from mlops.providers.sonicmoe import moe_composed
+
+    def repeated_activation(*args, **kwargs):
+        pytest.fail("the up-projection epilogue already computed SwiGLU")
+
+    monkeypatch.setattr(moe_composed, "activation", repeated_activation)
+    options = {"swiglu_limit": swiglu_limit, "grad_dtype": torch.float32}
+    actual = _run(COMPOSED, 52, "softmax_then_topk", **options)
+    expected = _run(SINGLE, 52, "softmax_then_topk", **options)
+    for result, reference in zip(actual, expected, strict=True):
+        _assert_close(result, reference)
+
+
+def test_saved_composition_accepts_the_preactivation_only_signature():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from mlops.providers.sonicmoe import moe_composed
+
+    # Saved graphs call the old operators positionally and omit the activation.
+    with FakeTensorMode():
+        x = torch.empty(16, 64, dtype=torch.bfloat16, requires_grad=True)
+        router = torch.empty(8, 64, requires_grad=True)
+        w13 = x.new_empty((8, 80, 64)).requires_grad_()
+        w2 = x.new_empty((8, 64, 40)).requires_grad_()
+        prepared = moe_composed._prepare_op(
+            x,
+            router,
+            w13,
+            x.new_empty((0,)),
+            2,
+            "softmax_then_topk",
+            1,
+            1,
+            1.0,
+            [16],
+            "float32",
+            None,
+            "native",
+            [],
+        )
+        assert len(prepared) == 11
+        _, _, _, _, scores, _, offsets, gather, scatter, reverse, h = prepared
+        result = moe_composed._finish_op(
+            h,
+            w2,
+            scores,
+            offsets,
+            gather,
+            scatter,
+            reverse,
+            x,
+            2,
+            None,
+            "native",
+            None,
+            [],
+        )
+        inputs = (x, router, w13, w2)
+        gradients = torch.autograd.grad(result.sum(), inputs)
+        assert [g.shape for g in gradients] == [w.shape for w in inputs]

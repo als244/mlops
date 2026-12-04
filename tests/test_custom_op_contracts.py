@@ -153,6 +153,7 @@ FORWARD_OPERATORS = {
     "moe_builtin_grouped_gemm_finish_fwd": moe_composed._finish_op,
     "moe_sonicmoe_fwd": sonicmoe_moe._forward_op,
     "moe_sonicmoe_prepare_fwd": sonicmoe_moe_composed._prepare_op,
+    "moe_sonicmoe_prepare_activated_fwd": sonicmoe_moe_composed._prepare_activated_op,
     "moe_sonicmoe_finish_fwd": sonicmoe_moe_composed._finish_op,
     "partial_rope_builtin_triton_fwd": partial_rope._forward_op,
     "rms_norm_builtin_triton_fwd": rms_norm_builtin._forward_op,
@@ -565,6 +566,10 @@ def _sonicmoe_prepare_args(weight_grad_dtype=None, compute_precision="native"):
     )
 
 
+def _sonicmoe_prepare_activated_args():
+    return (*_sonicmoe_prepare_args()[:-2], None)
+
+
 def _sonicmoe_finish_args(
     weight_grad_dtype=None, compute_precision="native", swiglu_limit=None
 ):
@@ -965,6 +970,11 @@ OPCHECK_CASES = (
     ("moe_finish", moe_composed._finish_op, _moe_finish_args),
     ("moe_sonicmoe", sonicmoe_moe._forward_op, _sonicmoe_moe_args),
     ("moe_sonicmoe_prepare", sonicmoe_moe_composed._prepare_op, _sonicmoe_prepare_args),
+    (
+        "moe_sonicmoe_prepare_activated",
+        sonicmoe_moe_composed._prepare_activated_op,
+        _sonicmoe_prepare_activated_args,
+    ),
     ("moe_sonicmoe_finish", sonicmoe_moe_composed._finish_op, _sonicmoe_finish_args),
     ("moe_sonicmoe_fp8", sonicmoe_moe._forward_op, _sonicmoe_fp8_args),
     (

@@ -363,6 +363,38 @@ def test_sonicmoe_charges_the_same_work_as_the_builtin(fake):
     )
     assert prepare == router_flops + up
     assert finish == activation + down + combine
+    assert (
+        _count(
+            ops.moe_sonicmoe_prepare_activated_fwd,
+            h2,
+            router,
+            w13,
+            bias,
+            *static[:-1],
+            None,
+        )
+        == prepare + activation
+    )
+    assert (
+        _count(
+            ops.moe_sonicmoe_finish_fwd,
+            h,
+            w2,
+            route_weights,
+            offsets,
+            index,
+            index,
+            index,
+            residual,
+            top_k,
+            None,
+            "native",
+            None,
+            [],
+            _tensor(16, 24),
+        )
+        == finish - activation
+    )
     prepare_backward = _count(
         ops.moe_sonicmoe_prepare_bwd,
         _f32(()),

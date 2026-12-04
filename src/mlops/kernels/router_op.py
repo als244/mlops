@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from ..expert_parallel.parameters import BF16ComputeWeight
+from ..expert_parallel.parameters import BF16ComputeWeight, dispatch_bf16_storage
 from .router import router_input_gradient, router_logits, router_weight_gradient
 
 
@@ -26,16 +26,6 @@ def logits(
 @logits.register_fake
 def _fake(hidden, weight, bias, weight_grad_dtype):
     return hidden.new_empty((hidden.shape[0], weight.shape[0]), dtype=torch.float32)
-
-
-def _dispatch(cls, func, types, args, kwargs):
-    return func(
-        *(
-            value._data if isinstance(value, BF16ComputeWeight) else value
-            for value in args
-        ),
-        **kwargs,
-    )
 
 
 @torch.library.custom_op(
@@ -100,5 +90,5 @@ def _backward(ctx, grad_logits):
 
 
 logits.register_autograd(_backward, setup_context=_setup)
-logits.register_torch_dispatch(BF16ComputeWeight, _dispatch)
-gradients.register_torch_dispatch(BF16ComputeWeight, _dispatch)
+logits.register_torch_dispatch(BF16ComputeWeight, dispatch_bf16_storage)
+gradients.register_torch_dispatch(BF16ComputeWeight, dispatch_bf16_storage)

@@ -1757,6 +1757,12 @@ and the single-region opaque control `builtin.moe.grouped_gemm`; or
 `native_torch.moe`. The SonicMoE forms are semantic-only and require BF16
 activations. BF16 expert computation supports capability 9.x/10.x; FP8 expert
 computation supports SM90 with the container and geometry restrictions above.
+In the BF16 SonicMoE composition, the routed up projection writes the
+pre-activation and its fused SwiGLU result. The down projection consumes
+SwiGLU directly. Its backward reads the pre-activation, so a recomputed stage
+can replay the up projection alone. A configured `swiglu_limit` applies
+inside the fused activation.
+
 The composed builtin keeps the same semantic call but exposes routing/dispatch/
 `w13` separately from SwiGLU/`w2`/combine so AOT can rematerialize `h13`
 without replaying the expert down projection. Routed expert activation remains

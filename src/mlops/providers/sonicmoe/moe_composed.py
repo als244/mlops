@@ -1,10 +1,9 @@
 """Trace-visible routed MoE through SonicMoE's kernels, as two opaque regions.
 
-Like the composed builtin, the routing/up-projection region yields the saved
-pre-activation ``h`` and the activation/down-projection/combine region
-consumes it, so AOTAutograd can rematerialize the first without replaying the
-second. The activation is recomputed from ``h`` where the second region needs
-it, as the builtin recomputes it from ``h13``.
+The BF16 up projection returns both its pre-activation and the SwiGLU from
+its GEMM epilogue. The down projection consumes SwiGLU in forward. Its fused
+derivative consumes the pre-activation in backward, so AOTAutograd can replay
+the up projection independently of the down projection.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import torch
 from ...dispatch import logical_costs as logical
 from ...dispatch.costs import flop_formula
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
+from ...expert_parallel.parameters import BF16ComputeWeight, dispatch_bf16_storage
 from ...kernels.moe_router import current_route_weight_precision, route
 from ...kernels.router import router_logits
 from ...moe import _production_shared_base
@@ -62,9 +62,9 @@ def _prepare_forward(
     lengths,
     weight_precision,
     compute_precision="native",
+    swiglu_limit=None,
 ):
-    """Route, build the metadata and compute ``h``, the value the down
-    projection needs."""
+    """Route and return the up projection's residuals and fused activation."""
     rows = h2.numel() // h2.shape[-1]
     normalized_lengths = normalized(lengths, rows)
     experts = router_weight.shape[0]
@@ -82,8 +82,8 @@ def _prepare_forward(
             weight_precision=str(weight_precision),
         )
         offsets, gather, scatter, reverse = metadata(route_ids, experts)
-        h, _activation = up_projection(
-            h2_flat, w13_experts, offsets, gather, compute_precision
+        h, activated = up_projection(
+            h2_flat, w13_experts, offsets, gather, compute_precision, limit=swiglu_limit
         )
         aux, counts, probability_sum = routing_statistics(
             logits,
@@ -104,6 +104,7 @@ def _prepare_forward(
             scatter,
             reverse,
             h,
+            activated,
         )
 
 
@@ -188,14 +189,17 @@ def _finish_forward(
     residual,
     compute_precision="native",
     swiglu_limit=None,
+    activated=None,
 ):
-    """Activate (clamped at ``swiglu_limit`` when given), project down, weight
-    and combine with the residual."""
+    """Project the activated rows down, weight and combine with the residual."""
     with torch.no_grad():
         residual_flat = residual.reshape(-1, residual.shape[-1]).contiguous()
         in_fp8 = compute_precision in fp8.PRECISIONS
+        if activated is None:
+            # FP8 activates during quantization. Older saved BF16 programs pass h alone.
+            activated = h if in_fp8 else activation(h, swiglu_limit)
         output = down_projection(
-            h if in_fp8 else activation(h, swiglu_limit),
+            activated,
             w2_experts,
             route_weights,
             offsets,
@@ -294,7 +298,75 @@ def _prepare_op(
         lengths=lengths,
         weight_precision=weight_precision,
         compute_precision=compute_precision,
+    )[:-1]
+
+
+@torch.library.custom_op("mlops::moe_sonicmoe_prepare_activated_fwd", mutates_args=())
+def _prepare_activated_op(
+    h2: torch.Tensor,
+    router_weight: torch.Tensor,
+    w13_experts: torch.Tensor,
+    router_bias: torch.Tensor,
+    top_k: int,
+    routing_mode: str,
+    n_group: int,
+    topk_group: int,
+    routed_scaling: float,
+    lengths: list[int],
+    weight_precision: str,
+    weight_grad_dtype: torch.dtype | None,
+    swiglu_limit: float | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    del weight_grad_dtype
+    return _prepare_forward(
+        h2,
+        router_weight,
+        w13_experts,
+        router_bias,
+        top_k=top_k,
+        routing_mode=routing_mode,
+        n_group=n_group,
+        topk_group=topk_group,
+        routed_scaling=routed_scaling,
+        lengths=lengths,
+        weight_precision=weight_precision,
+        swiglu_limit=swiglu_limit,
     )
+
+
+@_prepare_activated_op.register_fake
+def _prepare_activated_fake(
+    h2,
+    router_weight,
+    w13_experts,
+    router_bias,
+    top_k,
+    routing_mode,
+    n_group,
+    topk_group,
+    routed_scaling,
+    lengths,
+    weight_precision,
+    weight_grad_dtype,
+    swiglu_limit,
+):
+    residuals = residual_fakes(h2, router_weight, w13_experts, top_k, weight_precision)
+    h = residuals[-1]
+    activated = h.new_empty((h.shape[0], h.shape[1] // 2))
+    return *statistic_fakes(h2, router_weight), *residuals, activated
 
 
 @_prepare_op.register_fake
@@ -419,6 +491,15 @@ def _prepare_flops(
     ).logical_flops
 
 
+@flop_formula(_prepare_activated_op)
+def _prepare_activated_flops(
+    h2, router_weight, w13_experts, router_bias, top_k, *args, **kwargs
+):
+    return logical.moe_prepare(
+        h2, router_weight, w13_experts, top_k=top_k, fused_activation=True
+    ).logical_flops
+
+
 @flop_formula(_prepare_backward_op)
 def _prepare_backward_flops(
     grad_aux,
@@ -475,6 +556,7 @@ def _prepare_context(ctx, inputs, output):
         scatter,
         reverse,
         _h,
+        *cached_activation,
     ) = output
     ctx.save_for_backward(
         h2,
@@ -493,8 +575,9 @@ def _prepare_context(ctx, inputs, output):
     ctx.lengths = list(lengths)
     ctx.weight_grad_dtype = weight_grad_dtype
     ctx.compute_precision = compute_precision
+    ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(
-        counts, logits, route_ids, offsets, gather, scatter, reverse
+        counts, logits, route_ids, offsets, gather, scatter, reverse, *cached_activation
     )
 
 
@@ -560,6 +643,23 @@ _prepare_op.register_autograd(
 )
 
 
+def _prepare_activated_context(ctx, inputs, output):
+    _prepare_context(ctx, (*inputs[:-1], "native", []), output)
+
+
+def _prepare_activated_backward(ctx, *grads):
+    # The down-projection VJP already differentiates SwiGLU through h.
+    # Its cached forward value has no independent cotangent.
+    result = _prepare_autograd_backward(ctx, *grads[:-1])
+    return *result[:-2], None
+
+
+_prepare_activated_op.register_torch_dispatch(BF16ComputeWeight, dispatch_bf16_storage)
+_prepare_activated_op.register_autograd(
+    _prepare_activated_backward, setup_context=_prepare_activated_context
+)
+
+
 @torch.library.custom_op("mlops::moe_sonicmoe_finish_fwd", mutates_args=())
 def _finish_op(
     h: torch.Tensor,
@@ -575,6 +675,7 @@ def _finish_op(
     compute_precision: str,
     swiglu_limit: float | None,
     weight_components: list[torch.Tensor],
+    activated: torch.Tensor | None = None,
 ) -> torch.Tensor:
     del gather, scatter, top_k, weight_grad_dtype
     (w2_experts,) = fp8.weights(compute_precision, weight_components, w2_experts)
@@ -587,6 +688,7 @@ def _finish_op(
         residual,
         compute_precision,
         swiglu_limit,
+        activated,
     )
 
 
@@ -605,8 +707,19 @@ def _finish_fake(
     compute_precision,
     swiglu_limit,
     weight_components,
+    activated=None,
 ):
-    del h, w2_experts, route_weights, offsets, gather, scatter, reverse, top_k
+    del (
+        h,
+        w2_experts,
+        route_weights,
+        offsets,
+        gather,
+        scatter,
+        reverse,
+        top_k,
+        activated,
+    )
     del weight_grad_dtype, compute_precision, swiglu_limit, weight_components
     return torch.empty_like(residual)
 
@@ -673,9 +786,26 @@ def _finish_backward_fake(
 
 
 @flop_formula(_finish_op)
-def _finish_flops(h, w2_experts, *_rest, out_val=None, **_kwargs):
-    del out_val
-    return logical.moe_finish(h, w2_experts, entrypoint="forward").logical_flops
+def _finish_flops(
+    h,
+    w2_experts,
+    route_weights,
+    offsets,
+    gather,
+    scatter,
+    reverse,
+    residual,
+    top_k,
+    weight_grad_dtype,
+    compute_precision,
+    swiglu_limit,
+    weight_components,
+    activated=None,
+    **_kwargs,
+):
+    return logical.moe_finish(
+        h, w2_experts, activation_precomputed=activated is not None
+    ).logical_flops
 
 
 @flop_formula(_finish_backward_op)
@@ -700,6 +830,7 @@ def _finish_context(ctx, inputs, output):
         compute_precision,
         swiglu_limit,
         weight_components,
+        _activated,
     ) = inputs
     ctx.save_for_backward(
         h, w2_experts, route_weights, offsets, gather, scatter, *weight_components
@@ -708,6 +839,7 @@ def _finish_context(ctx, inputs, output):
     ctx.weight_grad_dtype = weight_grad_dtype
     ctx.compute_precision = compute_precision
     ctx.swiglu_limit = swiglu_limit
+    ctx.has_activation = _activated is not None
 
 
 def _finish_autograd_backward(ctx, grad_output):
@@ -739,6 +871,7 @@ def _finish_autograd_backward(ctx, grad_output):
         None,
         None,
         [None] * len(components),
+        *((None,) if ctx.has_activation else ()),
     )
 
 
@@ -788,19 +921,7 @@ def apply(
         shared_mode,
         swiglu_limit,
     )
-    (
-        aux,
-        counts,
-        probability_sum,
-        _logits,
-        route_weights,
-        _route_ids,
-        offsets,
-        gather,
-        scatter,
-        reverse,
-        h,
-    ) = _prepare_op(
+    prepare_inputs = (
         h2,
         router_weight,
         w13_experts,
@@ -813,9 +934,25 @@ def apply(
         list(normalized_lengths),
         current_route_weight_precision(),
         grad_dtype,
-        precision,
-        [],
     )
+    if precision in fp8.PRECISIONS:
+        prepared = _prepare_op(*prepare_inputs, precision, [])
+        activated = None
+    else:
+        *prepared, activated = _prepare_activated_op(*prepare_inputs, swiglu_limit)
+    (
+        aux,
+        counts,
+        probability_sum,
+        _,
+        route_weights,
+        _,
+        offsets,
+        gather,
+        scatter,
+        reverse,
+        h,
+    ) = prepared
     output = _finish_op(
         h,
         w2_experts,
@@ -830,6 +967,7 @@ def apply(
         precision,
         None if swiglu_limit is None else float(swiglu_limit),
         [],
+        activated,
     )
     return output, aux, counts, probability_sum
 

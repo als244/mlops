@@ -417,7 +417,13 @@ def _moe_finish_flops(assignments, expert_width, width, *, forward):
 
 
 def moe_prepare(
-    h2, router_weight, w13_experts, *, top_k, entrypoint="forward"
+    h2,
+    router_weight,
+    w13_experts,
+    *,
+    top_k,
+    entrypoint="forward",
+    fused_activation=False,
 ) -> CostHints:
     """The routing and up-projection region of ``moe``: logits, top-k, w13."""
     geometry = _moe_geometry(h2, router_weight, w13_experts, w13_experts, top_k)
@@ -429,10 +435,14 @@ def moe_prepare(
         geometry["packed"],
         forward=_entrypoint(entrypoint),
     )
+    if fused_activation:
+        flops += 5 * geometry["assignments"] * (geometry["packed"] // 2)
     return CostHints(logical_flops=flops)
 
 
-def moe_finish(h13, w2_experts, *, entrypoint="forward") -> CostHints:
+def moe_finish(
+    h13, w2_experts, *, entrypoint="forward", activation_precomputed=False
+) -> CostHints:
     """The activation, down-projection and combine region of ``moe``."""
     flops = _moe_finish_flops(
         h13.shape[0],
@@ -440,6 +450,8 @@ def moe_finish(h13, w2_experts, *, entrypoint="forward") -> CostHints:
         w2_experts.shape[1],
         forward=_entrypoint(entrypoint),
     )
+    if activation_precomputed:
+        flops -= 5 * h13.shape[0] * w2_experts.shape[2]
     return CostHints(logical_flops=flops)
 
 
