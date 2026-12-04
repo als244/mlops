@@ -1,10 +1,10 @@
 """Shared allocation policy for chunked language-model head operations."""
 
-HEAD_CHUNK_SCRATCH_BYTES = 256 << 20
+HEAD_CHUNK_SCRATCH_BYTES = 512 << 20
 
 
 def default_head_chunk_size(vocab_size: int) -> int:
-    """Return a 256-row-aligned chunk near the 256 MiB BF16 logits cap."""
+    """Size a 256-row-aligned chunk using the BF16 logits scratch target."""
     rows = HEAD_CHUNK_SCRATCH_BYTES // (2 * int(vocab_size))
     return max(512, (rows // 256) * 256)
 

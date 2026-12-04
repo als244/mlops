@@ -2001,9 +2001,9 @@ each chunk's loss gradient, and never retains full `[R,V]` logits.
 
 **Status:** Contributor constant
 
-`HEAD_CHUNK_SCRATCH_BYTES = 256 << 20` is the default 256 MiB target used to
-derive the temporary BF16 logits chunk. It is not a persistent allocation or
-model buffer.
+`HEAD_CHUNK_SCRATCH_BYTES = 512 << 20` targets 512 MiB for one temporary BF16
+logits buffer. Training can hold a logits-gradient buffer of the same size
+alongside it.
 
 ### `default_head_chunk_size`
 
@@ -2017,8 +2017,9 @@ default_head_chunk_size(vocab_size: int) -> int
 
 **Purpose and returns**
 
-Returns a 256-row-aligned token-chunk size targeting roughly
-`HEAD_CHUNK_SCRATCH_BYTES` for BF16 logits, with a minimum of 512 rows.
+Divides the byte target by the size of one BF16 vocabulary row, rounds down
+to a multiple of 256 token rows, and uses at least 512 rows. A head with
+151,936 vocabulary entries uses 1,536 tokens per chunk.
 
 **Constraints and exceptions**
 
