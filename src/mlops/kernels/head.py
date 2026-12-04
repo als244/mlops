@@ -1,6 +1,6 @@
 """Shared allocation policy for chunked language-model head operations."""
 
-HEAD_CHUNK_SCRATCH_BYTES = 512 << 20
+HEAD_CHUNK_SCRATCH_BYTES = 256 << 20
 
 
 def default_head_chunk_size(vocab_size: int) -> int:
