@@ -85,3 +85,21 @@ def test_grouped_attention_and_vjp_match_dense_causal_sdpa(device, dtype):
             else 2e-6
         )
         torch.testing.assert_close(computed.float(), wanted, atol=tol, rtol=tol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("budget", (4, 12, 68))
+def test_device_ranking_matches_earliest_ties_across_padded_tiles(budget):
+    torch.manual_seed(35)
+    pos = torch.tensor([[*range(19), *range(34)], [*range(53)]], dtype=torch.int32)
+    k = torch.randn(2, 53, 32)
+    from mlops.qwen4 import compress_keys
+
+    keys, ends, _ = compress_keys(k, pos, 4)
+    q = torch.randn(2, 53, 4, 32)
+    q[:, ::3] = 0
+    reference = select_compressed_blocks(q, keys, ends, pos, 4, budget)
+    device = select_compressed_blocks(
+        q.cuda(), keys.cuda(), ends.cuda(), pos.cuda(), 4, budget
+    )
+    torch.testing.assert_close(device.cpu(), reference)

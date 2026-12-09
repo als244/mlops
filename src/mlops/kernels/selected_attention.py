@@ -97,6 +97,15 @@ def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
         out = torch.empty_like(q)
         lse = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
         dq = dk = dv = None
+    # At the published 256-wide GQA geometry, a 16-key backward tile reduces
+    # register pressure on SM120. Forward keeps its wider online-softmax tile.
+    small_backward_tile = (
+        backward
+        and width == 256
+        and heads // groups == 8
+        and starts.shape[-1] >= 512
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    )
     _attention[(tokens, groups, batch)](
         q,
         k,
@@ -114,7 +123,7 @@ def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
         width,
         starts.shape[-1],
         block_size,
-        32,
+        16 if small_backward_tile else 32,
         max(16, triton.next_power_of_2(heads // groups)),
         backward,
         num_warps=4,
@@ -122,11 +131,15 @@ def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
     return (dq, dk.to(k.dtype), dv.to(v.dtype)) if backward else (out, lse)
 
 
-def block_scores(q, pooled, ends, positions, first, block_size):
+def block_scores(q, pooled, ends, positions, first, block_size, *, out=None):
     from .pooled_indexer import _pooled_scores_kernel
 
     count, heads, width = q.shape
-    scores = torch.empty((count, pooled.shape[0]), device=q.device, dtype=torch.float32)
+    scores = (
+        out
+        if out is not None
+        else torch.empty((count, pooled.shape[0]), device=q.device, dtype=torch.float32)
+    )
     _pooled_scores_kernel[(triton.cdiv(count, 16), triton.cdiv(pooled.shape[0], 64))](
         q,
         pooled,
@@ -152,3 +165,145 @@ def block_scores(q, pooled, ends, positions, first, block_size):
         positions_ptr=positions,
     )
     return scores
+
+
+@triton.jit
+def _rank_starts(
+    SCORES,
+    ENDS,
+    POS,
+    OUT,
+    first,
+    pools,
+    keep,
+    BLOCK: tl.constexpr,
+    COLS: tl.constexpr,
+    TOP: tl.constexpr,
+):
+    """Rank one score row in registers and write physical starts and the tail."""
+    row = tl.program_id(0)
+    col = tl.arange(0, COLS)
+    score = tl.load(SCORES + row.to(tl.int64) * pools + col, col < pools, -float("inf"))
+    # Scores are nonnegative. Equal ones prefer the earliest candidate.
+    bits = score.to(tl.int32, bitcast=True)
+    ranked = (bits.to(tl.int64) << 32) | (pools - 1 - col).to(tl.uint32).to(tl.int64)
+    ranked = tl.where(col < pools, ranked, -9223372036854775807 - 1)
+    if TOP == 1:
+        best = tl.expand_dims(tl.max(ranked, 0), 0)
+    else:
+        best = tl.topk(ranked, TOP)
+    candidate = pools - 1 - (best & 0xFFFFFFFF).to(tl.int32)
+    valid = (best >= 0) & ((best >> 32) < 0x7F800000)
+    end = tl.load(ENDS + candidate, valid, 0)
+    dest = OUT + row.to(tl.int64) * (keep + 1)
+    rank = tl.arange(0, TOP)
+    tl.store(dest + rank, tl.where(valid, end - BLOCK + 1, -1), rank < keep)
+    pos = tl.load(POS + row)
+    tl.store(dest + keep, first + row + 1 - (pos + 1) % BLOCK)
+
+
+def select_block_starts(q, pooled, ends, positions, block_size, selected):
+    """Reuse one bounded FP32 score tile for all packed queries and batches."""
+    batch, tokens = positions.shape
+    pools = pooled.shape[1]
+    keep = selected.shape[-1] - 1
+    tile = min(tokens, max(1, (1 << 20) // pools))
+    scratch = torch.empty((tile, pools), device=q.device, dtype=torch.float32)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    for b in range(batch):
+        for first in range(0, tokens, tile):
+            stop = min(first + tile, tokens)
+            span = slice(first, stop)
+            scores = scratch[: stop - first]
+            block_scores(
+                q[b, span],
+                pooled[b],
+                ends[b],
+                positions[b, span],
+                first,
+                block_size,
+                out=scores,
+            )
+            _rank_starts[(stop - first,)](
+                scores,
+                ends[b],
+                positions[b, span],
+                selected[b, span],
+                first,
+                pools,
+                keep,
+                block_size,
+                triton.next_power_of_2(pools),
+                triton.next_power_of_2(keep),
+                num_warps=8 if pools >= 4096 else 4,
+            )
+    return selected
+
+
+@triton.jit
+def _compress_packed_keys(
+    KEYS,
+    POS,
+    OUT,
+    ENDS,
+    START_POS,
+    T: tl.constexpr,
+    W: tl.constexpr,
+    STRIDE_B: tl.constexpr,
+    STRIDE_T: tl.constexpr,
+    STRIDE_W: tl.constexpr,
+    PSB: tl.constexpr,
+    PST: tl.constexpr,
+    R: tl.constexpr,
+    BR: tl.constexpr,
+    BW: tl.constexpr,
+):
+    block = tl.program_id(0)
+    batch = tl.program_id(1)
+    within = tl.arange(0, BR)
+    physical = block.to(tl.int64) * R + within
+    valid = (within < R) & (physical < T)
+    pos = tl.load(POS + batch * PSB + physical * PST, valid, 0)
+    end = tl.max(tl.where(valid & ((pos + 1) % R == 0), physical, -1), axis=0)
+    start = tl.maximum(0, end - R + 1)
+    # Empty physical tiles keep the same placeholder as the tensor reference.
+    # Their negative end excludes them from ranking.
+    rows = tl.minimum(start + within, T - 1)
+    cols = tl.arange(0, BW)
+    keys = tl.load(
+        KEYS
+        + batch.to(tl.int64) * STRIDE_B
+        + rows[:, None] * STRIDE_T
+        + cols[None, :] * STRIDE_W,
+        (within[:, None] < R) & (cols[None, :] < W),
+        0,
+    )
+    slot = batch.to(tl.int64) * tl.num_programs(0) + block
+    tl.store(OUT + slot * W + cols, tl.sum(keys.to(tl.float32), 0) / R, cols < W)
+    tl.store(ENDS + slot, end)
+    tl.store(START_POS + slot, tl.load(POS + batch * PSB + start * PST))
+
+
+def compress_packed_keys(keys, positions, ratio):
+    batch, length, width = keys.shape
+    blocks = triton.cdiv(length, ratio)
+    out = keys.new_empty((batch, blocks, width))
+    ends = positions.new_empty((batch, blocks), dtype=torch.int64)
+    start_pos = torch.empty_like(ends, dtype=positions.dtype)
+    if batch and blocks:
+        _compress_packed_keys[(blocks, batch)](
+            keys,
+            positions,
+            out,
+            ends,
+            start_pos,
+            length,
+            width,
+            *keys.stride(),
+            *positions.stride(),
+            ratio,
+            triton.next_power_of_2(ratio),
+            triton.next_power_of_2(width),
+        )
+    return out, ends, start_pos

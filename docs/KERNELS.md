@@ -48,9 +48,17 @@ profiles must be rebuilt and reprofiled.
 
 ## Compressed block selection and grouped-query attention
 
-`select_compressed_blocks` scores already-pooled, normalized keys using the tiled pooled-indexer scorer. It ranks valid complete blocks within each packed sequence, breaks equal scores by physical order, and appends the unfinished causal block. The result stores one int32 start per block and per query. Score scratch is bounded by query tiles.
+`select_compressed_blocks` scores already-pooled, normalized keys using the tiled pooled-indexer scorer. It ranks valid complete blocks within each packed sequence, breaks equal scores by physical order, and appends the unfinished causal block. The result stores one int32 start per block and per query. On CUDA with up to 16,384 pooled keys, the scorer reuses a single FP32 query tile and a second kernel selects starts using the score and physical order together. Its score tile holds at most 1,048,576 elements. Wider pools use the tiled tensor ranking path.
 
 `selected_block_attention` uses these starts to read the grouped keys and values directly. Its FP16 and BF16 Triton kernel computes online softmax with FP32 accumulators. Backward recomputes probabilities and accumulates key and value gradients in FP32. Both stages avoid materializing gathered key/value tensors for every query. PyTorch provides the CPU and FP32 attention path.
+
+The selector declares its complete result as backward state. The sparse attention forward declares return index 1 (the FP32 log-sum-exp) as compact backward state. Graph compilers can retain the larger activation as well to eliminate forward replay.
+
+## Qwen4 streams and packed lexical memory
+
+`grouped_rms_norm` normalizes the last dimension of `[..., groups, width]` using a `[groups, width]` gain. It shares the tiled RMSNorm reduction and supports zero-centered gains. Frozen gains require only the input gradient in backward. Trainable gains use FP32 partial reductions.
+
+The `mlops.qwen4` API implements the decoder's feature-wise sigmoid stream mix, scalar-gated residual injection, and per-stream normalized dot product. The CUDA kernels reduce over groups or features in registers and preserve the checkpoint's activation casts. The lexical convolution fuses sequence-aware dilated depthwise taps, SiLU and residual addition. The hash kernel restarts previous-token history at EOS and packed boundaries. `compress_keys` returns pooled indexer keys, physical block ends and rotary positions in one pass over strided keys. It supports sequences that start inside a physical compression tile.
 
 ## KDA and tied-latent sparse attention
 

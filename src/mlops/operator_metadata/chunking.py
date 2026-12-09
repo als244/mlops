@@ -2,6 +2,20 @@
 
 from dataclasses import dataclass
 
+# Each of these operations reads across token boundaries. A token-local
+# execution loop must pass the complete sequence through a separate region.
+COMPLETE_SEQUENCE_TARGETS = frozenset(
+    {
+        "mlops.select_compressed_blocks.default",
+        "mlops.selected_block_gqa_fwd.default",
+        "mlops.selected_block_gqa_bwd.default",
+        "mlops.qwen4_compress_keys.default",
+        "mlops.qwen4_ngram_indices.default",
+        "mlops.qwen4_ple_conv_fwd.default",
+        "mlops.qwen4_ple_conv_bwd.default",
+    }
+)
+
 
 @dataclass(frozen=True)
 class AxisFromInput:
@@ -76,6 +90,17 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
     specifications = {
         "rms_norm_builtin_triton_fwd": ((same, AxisFromInput(0, 1)), ()),
         "rms_norm_builtin_triton_bwd": ((same, None), (1,)),
+        "grouped_rms_norm_fwd": ((same, AxisFromInput(0, 1)), ()),
+        "grouped_rms_norm_bwd": ((same, None), (1,)),
+        "qwen4_normalized_dot": ((AxisFromInput(0, 1),) * 3, ()),
+        "qwen4_normalized_dot_bwd": (
+            (AxisFromInput(1), AxisFromInput(2), None, None),
+            (2, 3),
+        ),
+        "qwen4_stream_mix": ((FactoredAxis(-2),), ()),
+        "qwen4_stream_mix_bwd": ((AxisFromInput(1), AxisFromInput(2)), ()),
+        "qwen4_stream_inject": ((same,), ()),
+        "qwen4_stream_inject_bwd": ((AxisFromInput(1), AxisFromInput(2)), ()),
         "swiglu_builtin_triton_fwd": ((same,), ()),
         "swiglu_builtin_triton_bwd": ((same, same), ()),
         "packed_swiglu_builtin_triton_fwd": ((flat,), ()),

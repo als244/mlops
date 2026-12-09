@@ -7,6 +7,7 @@ Callers adapt these records to their own compiler APIs and choose all policies.
 """
 
 from .chunking import (
+    COMPLETE_SEQUENCE_TARGETS,
     AxisFromInput,
     ChunkLocalOutput,
     FactoredAxis,
@@ -26,6 +27,7 @@ from .layouts import OperatorInputLayouts, fla_input_layouts
 from .preparation import KernelPreparation, operator_preparations, sonicmoe_preparation
 
 __all__ = [
+    "COMPLETE_SEQUENCE_TARGETS",
     "AxisFromInput",
     "ChunkLocalOutput",
     "FactoredAxis",

@@ -1,6 +1,7 @@
 """Public semantic tensor operations with ordinary PyTorch autograd."""
 
 from . import optim as optim
+from . import qwen4 as qwen4
 from .causal_conv import causal_conv_silu, causal_conv_silu_qkv
 from .cross_entropy import cross_entropy
 from .dispatch.context import apply_environment_overrides
@@ -37,6 +38,7 @@ from .lora_head import lora_head_loss
 from .mla import sparse_mla
 from .moe import moe
 from .partial_rope import partial_rope
+from .providers.builtin.grouped_rms_norm import grouped_rms_norm
 from .rms_norm import rms_norm
 from .rope import rope
 from .rope_tables import build_rope_tables
@@ -60,6 +62,7 @@ __all__ = [
     "flash_attention",
     "gated_rms_norm",
     "gelu",
+    "grouped_rms_norm",
     "head_loss",
     "head_objective",
     "index_scores",

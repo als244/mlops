@@ -77,6 +77,7 @@ def _bwd_fake(grad, q, k, v, starts, out, lse, block_size):
 def _ctx(ctx, inputs, output):
     q, k, v, starts, ctx.block_size = inputs
     ctx.save_for_backward(q, k, v, starts, *output)
+    ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(output[1])
 
 
@@ -158,13 +159,17 @@ def _select(q, pooled, ends, positions, block_size, budget, *, fused):
     )
     if not tokens or not batch:
         return selected
+    pooled = pooled.contiguous()
+    ends = ends.contiguous()
+    positions = positions.contiguous()
+    if fused and 0 < pools <= 16384:
+        from ...kernels.selected_attention import select_block_starts
+
+        return select_block_starts(q, pooled, ends, positions, block_size, selected)
     # Bound score and ranking scratch independently of sequence length.
     per_pass = max(1, min(256, (1 << 20) // max(pools, 1)))
     token = torch.arange(tokens, device=q.device)
     tie = torch.arange(pools - 1, -1, -1, device=q.device, dtype=torch.int64)
-    pooled = pooled.contiguous()
-    ends = ends.contiguous()
-    positions = positions.contiguous()
     for b in range(batch):
         for first in range(0, tokens, per_pass):
             span = slice(first, first + per_pass)
@@ -249,3 +254,10 @@ def _select_fake(q, pooled, ends, positions, block_size, budget):
 @flop_formula(select_compressed_blocks)
 def _selection_flops(q, pooled, ends, positions, block_size, budget, out_val=None):
     return 2 * q.numel() * pooled.shape[1]
+
+
+# Selection is a discrete forward decision. The log normalizer is compact
+# state for that exact decision. A graph-pair policy can additionally retain
+# the attended values when eliminating the complete forward replay pays off.
+torch.ops.mlops.select_compressed_blocks.default.retain_for_backward = True
+torch.ops.mlops.selected_block_gqa_fwd.default.retain_output_indices_for_backward = (1,)

@@ -16,10 +16,15 @@ from mlops.preparation.packed_sequence import _prepare_op
 from mlops.projected_relative_attention import projected_relative_gqa
 from mlops.providers.builtin import (
     dynamic_residual_conv,
+    grouped_rms_norm,
     groupwise_experts,
     inkling_activation,
     message_gate,
     microscaled_experts,
+    qwen4_engram,
+    qwen4_indexer,
+    qwen4_normalized_dot,
+    qwen4_streams,
 )
 from mlops.providers.builtin import (
     sigmoid_routing as routing,
@@ -140,6 +145,11 @@ FORWARD_OPERATORS = {
     "causal_conv_silu_fla_fwd": fla_hybrid._causal_forward_op,
     "causal_conv_silu_qkv_fla_fwd": fla_split_conv._forward,
     "cross_entropy_builtin_triton_fwd": cross_entropy._forward_op,
+    "grouped_rms_norm_fwd": grouped_rms_norm._forward,
+    "qwen4_stream_mix": qwen4_streams._mix,
+    "qwen4_stream_inject": qwen4_streams._inject,
+    "qwen4_normalized_dot": qwen4_normalized_dot._dot,
+    "qwen4_ple_conv_fwd": qwen4_engram._conv,
     "selected_block_gqa_fwd": selected_attention._fwd,
     "dsa_attention_builtin_sparse_fwd": dsa._attention_forward_op,
     "embedding_builtin_deterministic_fwd": embedding._forward_op,
@@ -170,6 +180,11 @@ FORWARD_OPERATORS = {
 }
 
 BACKWARD_OPERATORS = {
+    "grouped_rms_norm_bwd",
+    "qwen4_stream_mix_bwd",
+    "qwen4_stream_inject_bwd",
+    "qwen4_normalized_dot_bwd",
+    "qwen4_ple_conv_bwd",
     "selected_block_gqa_bwd",
     "dynamic_residual_conv_backward",
     "message_gate_backward_rows",
@@ -230,6 +245,8 @@ BACKWARD_OPERATORS = {
 }
 
 AUXILIARY_OPERATORS = {
+    "qwen4_ngram_indices": qwen4_engram.qwen4_ngram_indices,
+    "qwen4_compress_keys": qwen4_indexer._compress,
     "select_compressed_blocks": selected_attention.select_compressed_blocks,
     # These backward variants mutate explicit gradient destinations. Their
     # schemas and AOT functionalization are checked by the destination tests.
@@ -754,6 +771,44 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    (
+        "qwen4_normalized_dot",
+        qwen4_normalized_dot._dot,
+        lambda: (
+            _parameter(2, 7, 3, 32),
+            _parameter(2, 7, 3, 32),
+            _parameter(3, 32),
+            _parameter(3, 32),
+            1e-6,
+            None,
+        ),
+    ),
+    (
+        "grouped_rms_norm",
+        grouped_rms_norm._forward,
+        lambda: (_parameter(2, 7, 3, 32), _parameter(3, 32), 1e-5, True, None),
+    ),
+    (
+        "qwen4_stream_mix",
+        qwen4_streams._mix,
+        lambda: (_parameter(2, 7, 3, 32), _parameter(2, 7, 3, 32)),
+    ),
+    (
+        "qwen4_stream_inject",
+        qwen4_streams._inject,
+        lambda: (_parameter(2, 7, 3, 32), _parameter(2, 7, 32), _parameter(2, 7, 3)),
+    ),
+    (
+        "qwen4_ple_conv",
+        qwen4_engram._conv,
+        lambda: (
+            _parameter(1, 7, 32),
+            _parameter(32, 3),
+            torch.arange(7, device="cuda")[None],
+            _parameter(1, 7, 32),
+            2,
+        ),
+    ),
     (
         "selected_block_gqa",
         selected_attention._fwd,
