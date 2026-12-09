@@ -29,6 +29,11 @@ preparations = operator_preparations()
 
 ## Independent axes and reductions
 
+`COMPLETE_SEQUENCE_TARGETS` lists dispatcher targets whose outputs depend
+on context across a packed sequence. A compiler must preserve that context
+when partitioning the token axis. Examples include causal block selection
+and n-gram indexing, both of which read tokens outside a projection chunk.
+
 Each `OperatorChunking` contains a dispatcher target, semantic version, one entry
 per output and additive-reduction positions. Changing the version must invalidate
 compiled artifacts that rely on those output descriptions. The records describe semantics,

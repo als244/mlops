@@ -98,6 +98,10 @@ mhc_tilekernels = importlib.import_module(
 mhc_deepgemm = importlib.import_module("mlops.providers.deepgemm.hyper_connection")
 
 FORWARD_OPERATORS = {
+    "scaled_fp8_embedding": embedding.scaled_fp8_embedding,
+    "block_fp8_grouped_projection": importlib.import_module(
+        "mlops.lora.block_projection"
+    )._product,
     "dynamic_residual_conv": dynamic_residual_conv.dynamic_residual_conv,
     "normalized_message_gate": message_gate._gate,
     "packed_residual_conv": inkling_activation.packed_residual_conv,
@@ -247,6 +251,9 @@ BACKWARD_OPERATORS = {
 }
 
 AUXILIARY_OPERATORS = {
+    "requantize_block_fp8": importlib.import_module(
+        "mlops.providers.builtin.block_fp8"
+    ).requantize_block_fp8,
     "qwen4_ngram_indices": qwen4_engram.qwen4_ngram_indices,
     "qwen4_compress_keys": qwen4_indexer._compress,
     "select_compressed_blocks": selected_attention.select_compressed_blocks,

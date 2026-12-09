@@ -2288,9 +2288,39 @@ Call this operation from the head module selected for LoRA. Merely replacing
 a Linear's forward does not change callers that read its weight directly.
 
 
-### Scaled FP8 embedding lookup
+### `scaled_fp8_embedding`
 
 `mlops.scaled_fp8_embedding(tokens, weight, scale)` gathers from a frozen,
 contiguous E4M3 table and returns `[*tokens.shape, weight.shape[1]]` in the
 shared scale's dtype. The CUDA kernel reads and rescales only the selected
 rows, including when the table is backed by CUDA-registered host pages.
+
+### `requantize_block_fp8`
+
+`requantize_block_fp8(master)` encodes a floating tensor of shape
+`[..., M, N]` as E4M3 values and FP32 scales. Each matrix has one scale
+per 128×128 block, including partially filled edge blocks. An optimizer
+can call it after updating its master. [Block-scaled compute weights](OPTIMIZERS.md#block-scaled-fp8-compute-weights)
+
+### `grouped_rms_norm`
+
+`grouped_rms_norm(x, weight, eps=1e-5, *, zero_centered=False)` normalizes
+each row of `x[..., groups, width]` over its final dimension with its own
+group's `weight[groups, width]`. Set `zero_centered=True` to use `1 + weight`
+as the gain. Forward and backward use the same `eps`.
+
+### `select_compressed_blocks`
+
+`select_compressed_blocks(q, pooled, ends, positions, block_size, budget)`
+scores pooled keys against the index queries. Physical block ends and
+document-relative positions enforce causality across packed documents.
+The result contains the selected block starts and a final causal tail.
+[Selection shapes and tie handling](ATTENTION.md#compressed-blocks-and-grouped-query-attention)
+
+### `selected_block_attention`
+
+`selected_block_attention(q, k, v, starts, block_size)` evaluates causal
+grouped-query attention over the supplied blocks. The output has the shape
+and dtype of `q`. Backward uses the saved selection and log-sum-exp to
+differentiate the query, key and value tensors.
+[Selected attention](ATTENTION.md#compressed-blocks-and-grouped-query-attention)

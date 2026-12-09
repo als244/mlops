@@ -23,6 +23,7 @@ _OPERATOR_MODULES = (
     "mlops.providers.builtin.sigmoid_routing",
     "mlops.kernels.router_op",
     "mlops.providers.builtin.groupwise_experts",
+    "mlops.lora.block_projection",
     "mlops.lora.grouped",
     "mlops.lora.routing",
     "mlops.providers.sonicmoe.lora",
