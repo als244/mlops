@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as functional
+from torch.nn import functional
 
 
 def fla_causal_conv_forward(x, weight, cumulative, chunk_indices=None):
@@ -11,7 +11,7 @@ def fla_causal_conv_forward(x, weight, cumulative, chunk_indices=None):
 
     sequence_metadata = None if cumulative.numel() == 0 else cumulative
     output, _final = causal_conv1d_fwd(
-        x.contiguous().unsqueeze(0),
+        x.unsqueeze(0),
         weight.squeeze(1).contiguous(),
         bias=None,
         residual=None,
@@ -26,14 +26,12 @@ def fla_causal_conv_forward(x, weight, cumulative, chunk_indices=None):
     return output.squeeze(0)
 
 
-def fla_causal_conv_backward(
-    grad_output, x, weight, cumulative, chunk_indices=None
-):
+def fla_causal_conv_backward(grad_output, x, weight, cumulative, chunk_indices=None):
     from fla.modules.conv.triton.ops import causal_conv1d_bwd
 
     grad_x, grad_weight, _bias, _residual, _initial = causal_conv1d_bwd(
-        x.contiguous().unsqueeze(0),
-        grad_output.contiguous().unsqueeze(0),
+        x.unsqueeze(0),
+        grad_output.unsqueeze(0),
         dht=None,
         weight=weight.squeeze(1).contiguous(),
         bias=None,
@@ -41,9 +39,7 @@ def fla_causal_conv_backward(
         activation="silu",
         cu_seqlens=None if cumulative.numel() == 0 else cumulative,
         chunk_indices=(
-            None
-            if cumulative.numel() == 0 or chunk_indices is None
-            else chunk_indices
+            None if cumulative.numel() == 0 or chunk_indices is None else chunk_indices
         ),
     )
     return grad_x.squeeze(0), grad_weight.unsqueeze(1)

@@ -5,8 +5,16 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
-def _attention(
+def _selected_block_gqa_name(specialization):
+    return (
+        "mlops_selected_block_gqa_backward"
+        if specialization.constants["BACKWARD"]
+        else "mlops_selected_block_gqa_forward"
+    )
+
+
+@triton.jit(repr=_selected_block_gqa_name)
+def _selected_block_gqa(
     Q,
     K,
     V,
@@ -106,7 +114,7 @@ def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
         and starts.shape[-1] >= 512
         and torch.cuda.get_device_capability(q.device) == (12, 0)
     )
-    _attention[(tokens, groups, batch)](
+    _selected_block_gqa[(tokens, groups, batch)](
         q,
         k,
         v,

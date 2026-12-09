@@ -157,3 +157,37 @@ def test_conv_autograd_selects_input_only_or_full_backward(train_weight):
         else "mlops.causal_conv_silu_fla_input_bwd.default"
     )
     assert name in backward_targets
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_fla_convolution_reads_a_strided_projection_and_gradient(packed, transpose):
+    from mlops.kernels.causal_conv import (
+        fla_causal_conv_backward,
+        fla_causal_conv_forward,
+    )
+
+    torch.manual_seed(84)
+    device = "cuda"
+    tokens, channels = 137, 128
+    x = torch.randn(tokens, channels + 64, device=device, dtype=torch.bfloat16)[
+        :, :channels
+    ]
+    if transpose:
+        x = torch.randn(channels, tokens, device=device, dtype=x.dtype).T
+    grad = torch.randn(tokens, channels + 16, device=device, dtype=x.dtype)[
+        :, 8 : 8 + channels
+    ]
+    w = torch.randn(channels, 1, 4, device=device)
+    lengths = torch.tensor(
+        [0, 23, 80, tokens] if packed else [], dtype=torch.int32, device=device
+    )
+    out = fla_causal_conv_forward(x, w, lengths)
+    assert out.is_contiguous()
+    dx, dw = fla_causal_conv_backward(grad, x, w, lengths)
+    expected = fla_causal_conv_forward(x.contiguous(), w, lengths)
+    ref_dx, ref_dw = fla_causal_conv_backward(
+        grad.contiguous(), x.contiguous(), w, lengths
+    )
+    for actual, reference in [(out, expected), (dx, ref_dx), (dw, ref_dw)]:
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)

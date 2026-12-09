@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from mlops import head_loss
 from mlops.lora import LoRAConfig, apply_lora, parameter_report
 from mlops.lora.grouped import grouped_linear
-from mlops.lora.routing import sum_rows
+from mlops.lora.routing import combine_rows, sum_rows
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -37,6 +37,34 @@ def test_unweighted_expert_sum_and_gradient(device, top_k):
     grad = torch.randn(width, tokens, dtype=y.dtype, device=device).T
     (dy,) = torch.autograd.grad(actual, y, grad)
     torch.testing.assert_close(dy, grad[order.long() // top_k], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width,top_k", [(37, 1), (259, 3), (2048, 8)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_weighted_combine_backward_uses_the_expert_permutation(width, top_k, dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(121)
+    tokens = 17
+    order = torch.randperm(tokens * top_k, device="cuda", dtype=torch.int32)
+    slots = order.argsort().int().view(tokens, top_k)
+    y = torch.randn(
+        order.numel(), width, device="cuda", dtype=dtype, requires_grad=True
+    )
+    weights = torch.randn(tokens, top_k, device="cuda", requires_grad=True)
+    residual = y.new_zeros(tokens, width, requires_grad=True)
+    dy = torch.randn(width, tokens, device="cuda", dtype=dtype).T
+    combined = combine_rows(y, order, slots, weights, residual)
+    actual = torch.autograd.grad(combined, (y, weights, residual), dy)
+    expected = (
+        (dy[order.long() // top_k].float() * weights.flatten()[order.long(), None]).to(
+            dtype
+        ),
+        (y[slots.long()].float() * dy[:, None, :].float()).sum(-1),
+        dy,
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, atol=1e-4, rtol=2e-5)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

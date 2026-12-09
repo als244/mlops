@@ -89,7 +89,7 @@ def _causal_forward_op(
 @_causal_forward_op.register_fake
 def _causal_forward_fake(x, weight, cumulative, chunk_indices=None):
     del weight, cumulative, chunk_indices
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("mlops::causal_conv_silu_fla_bwd", mutates_args=())

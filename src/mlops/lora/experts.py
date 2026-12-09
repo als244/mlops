@@ -45,9 +45,11 @@ def reset_factors(module):
 
 def _project(x, weight, a, b, offsets, scale):
     low = grouped_linear(x, a.to(x.dtype), offsets)
-    return grouped_linear(x, weight, offsets) + scale * grouped_linear(
-        low, b.to(x.dtype), offsets
-    )
+    base = grouped_linear(x, weight, offsets)
+    adapter = grouped_linear(low, b.to(x.dtype), offsets)
+    if isinstance(scale, (int, float)) and scale == 1:
+        return base + adapter
+    return base + scale * adapter
 
 
 def expert_lora(

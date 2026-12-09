@@ -7,7 +7,7 @@ import torch
 try:
     import triton
     import triton.language as tl
-except Exception:  # pragma: no cover
+except Exception:  # noqa: BLE001  # Triton may be present with unusable native libraries.
     triton = None
     tl = None
 
@@ -102,6 +102,32 @@ if triton is not None:
             accumulator += a * b
         tl.store(output_ptr + row, tl.sum(accumulator))
 
+    @triton.jit
+    def _moe_weighted_combine_backward(
+        GRAD,
+        EXPERT,
+        ORDER,
+        WEIGHTS,
+        DEXPERT,
+        DWEIGHTS,
+        TOP_K: tl.constexpr,
+        WIDTH: tl.constexpr,
+        TILE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        assignment = tl.load(ORDER + row).to(tl.int64)
+        token = assignment // TOP_K
+        weight = tl.load(WEIGHTS + assignment).to(tl.float32)
+        dot = tl.full((TILE,), 0, tl.float32)
+        for tile in range(tl.cdiv(WIDTH, TILE)):
+            cols = tile * TILE + tl.arange(0, TILE)
+            valid = cols < WIDTH
+            grad = tl.load(GRAD + token * WIDTH + cols, valid, 0).to(tl.float32)
+            expert = tl.load(EXPERT + row * WIDTH + cols, valid, 0).to(tl.float32)
+            dot += grad * expert
+            tl.store(DEXPERT + row * WIDTH + cols, grad * weight, valid)
+        tl.store(DWEIGHTS + assignment, tl.sum(dot, 0))
+
 
 def sort_assignments(route_ids, experts):
     flat = route_ids.reshape(-1).long()
@@ -194,6 +220,41 @@ def combine(source, slots, weights, residual):
     )
     output.copy_((residual.float() + result).to(output.dtype))
     return output
+
+
+def combine_backward(grad, expert, order, slots, weights):
+    """Differentiate the weighted sum using the assignment-to-token permutation."""
+    grad = grad.contiguous()
+    if (
+        triton is not None
+        and grad.is_cuda
+        and expert.is_contiguous()
+        and weights.is_contiguous()
+        and order.is_contiguous()
+        and grad.dtype == expert.dtype
+        and grad.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and weights.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and slots.shape[1] > 0
+        and expert.shape[1] > 0
+    ):
+        dy, dp = torch.empty_like(expert), torch.empty_like(weights)
+        if order.numel():
+            _moe_weighted_combine_backward[(order.numel(),)](
+                grad,
+                expert,
+                order,
+                weights,
+                dy,
+                dp,
+                slots.shape[1],
+                expert.shape[1],
+                min(1024, triton.next_power_of_2(expert.shape[1])),
+            )
+        return dy, dp
+    dispatched = dispatch(grad, order, slots.shape[1])
+    dp = row_dot(dispatched, expert)[slots.reshape(-1).long()].view_as(weights)
+    scale_rows_(dispatched, weights.reshape(-1)[order.long()].float())
+    return dispatched, dp.to(weights.dtype)
 
 
 def scale_rows_(x, scale):

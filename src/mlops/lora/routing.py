@@ -5,10 +5,9 @@ import torch
 from ..dispatch.costs import flop_formula
 from ..kernels.moe_dispatch import (
     combine,
+    combine_backward,
     dispatch,
     dispatch_backward,
-    row_dot,
-    scale_rows_,
     sort_assignments,
 )
 from ..kernels.moe_router import current_route_weight_precision, route, route_backward
@@ -262,14 +261,7 @@ def _combine_backward(
     slots: torch.Tensor,
     weights: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dispatched = dispatch(grad.contiguous(), order, slots.shape[1])
-    dp = (
-        row_dot(dispatched, y)[slots.reshape(-1).long()]
-        .view_as(weights)
-        .to(weights.dtype)
-    )
-    scale_rows_(dispatched, weights.reshape(-1)[order.long()].float())
-    return dispatched, dp
+    return combine_backward(grad, y, order, slots, weights)
 
 
 @_combine_backward.register_fake
