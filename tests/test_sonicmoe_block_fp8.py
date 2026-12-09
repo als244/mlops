@@ -409,9 +409,12 @@ def test_dispatch_follows_block_weights():
     assert selected.provider == "sonicmoe"
     from mlops.providers.builtin import moe as builtin_moe
 
-    assert not builtin_moe.supports(*primals, surface="semantic", **options)
-    assert builtin_moe.supports(
-        *primals, surface="semantic", compute_precision="bf16", **options
+    for precision in (None, "fp8_block", "bf16"):
+        assert builtin_moe.supports(
+            *primals, surface="semantic", compute_precision=precision, **options
+        )
+    assert not builtin_moe.supports(
+        *primals, surface="semantic", compute_precision="fp8_current", **options
     )
     refusal = sonicmoe_moe.supports(
         *primals, surface="semantic", compute_precision="fp8_current", **options
