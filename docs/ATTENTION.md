@@ -12,6 +12,7 @@ task scheduling.
 - [Hyper-connections](#hyper-connections)
 - [KDA](#kda)
 - [Pooled indexing](#pooled-indexing)
+- [Compressed blocks and grouped-query attention](#compressed-blocks-and-grouped-query-attention)
 - [Sparse attention and MLA](#sparse-attention-and-mla)
 - [Precision](#precision)
 - [Validation and scope](#validation-and-scope)
@@ -194,6 +195,28 @@ selected indices, padded with -1.
   boundaries, complete pools use a device prefix sum and scoring uses a reusable
   workspace bounded by the token capacity. Short sequences still select every
   causal key; longer ones use the same pooled-score and incomplete-tail rules.
+
+## Compressed blocks and grouped-query attention
+
+`mlops.select_compressed_blocks(q, pooled, ends, positions, block_size, budget)`
+accepts index queries `[B,T,Hindex,Dindex]`, pooled keys `[B,P,Dindex]`,
+inclusive physical block ends `[B,P]` and document-relative token positions
+`[B,T]`. Positions restart at zero for each packed document. A negative end
+marks an unused pool. The token budget must be a positive multiple of the
+block size.
+
+For each query, the selector sums the positive parts of its per-head dot
+products with each eligible pooled key. It returns INT32 physical starts
+in descending score order, breaking ties by pool column and padding missing
+winners with `-1`. The final entry gives the start of the current causal tail.
+The result shape is `[B,T,min(P, budget // block_size) + 1]`.
+
+Pass those starts to `mlops.selected_block_attention(q, k, v, starts, block_size)`.
+The attention projections are independent of the index projections. Queries have
+shape `[B,T,Hq,D]`, keys and values have shape `[B,T,Hkv,D]`, and `Hq` must
+be divisible by `Hkv`. The operation applies causal attention over the selected
+tokens and returns the query shape and dtype. Autograd supplies gradients for
+queries, keys and values. The selector returns integer indices. [CUDA kernels and workspace](KERNELS.md#compressed-block-selection-and-grouped-query-attention)
 
 ## Sparse attention and MLA
 

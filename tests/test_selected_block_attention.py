@@ -107,9 +107,17 @@ def test_device_ranking_matches_earliest_ties_across_padded_tiles(budget):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    ("pools", "budget"), ((16384, 2048), (32769, 2048), (65536, 2048), (65536, 8192))
+    ("pools", "budget"),
+    (
+        (8192, 2048),
+        (16384, 2048),
+        (32768, 2048),
+        (32769, 2048),
+        (65536, 2048),
+        (65536, 8192),
+    ),
 )
-def test_long_indexer_merges_rank_tiles_with_stable_global_ties(pools, budget):
+def test_long_indexer_preserves_stable_global_ties(pools, budget):
     torch.manual_seed(370)
     # Interleave eligible ends across every rank tile. Zero queries tie all
     # eligible groups, while the other rows select by score across tiles.

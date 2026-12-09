@@ -234,15 +234,10 @@ def select_block_starts(q, pooled, ends, positions, block_size, selected):
     pools = pooled.shape[1]
     keep = selected.shape[-1] - 1
     top = triton.next_power_of_2(keep)
-    batched_rank = (
-        keep == 512
-        and 8192 <= pools <= 32768
-        and torch.cuda.get_device_capability(q.device) in ((9, 0), (12, 0))
-    )
+    batched_rank = keep == 512 and pools >= 8192
     if batched_rank:
-        # At most 64 MiB of scores and 4 MiB of candidate IDs. The score
-        # and rank grids each handle up to 1,024 independent queries at once.
-        tile = min(tokens, 1024, (16 << 20) // pools)
+        # Budget 64 MiB for scores, with at least one complete row per grid.
+        tile = min(tokens, 1024, max(1, (16 << 20) // pools))
         shortlist = torch.empty((tile, 2 * keep), device=q.device, dtype=torch.int32)
         samples = 1024
         probe_rank = max(1, (3 * keep * samples + pools) // (2 * pools))
