@@ -12,9 +12,10 @@ FP32 partial by its block's scale before adding it into the accumulator.
 
 The rows are expert-sorted, ``offsets [E + 1]`` bounding each expert's, and
 may be gathered from a larger operand by ``gather``. The rows' operand is FP8
-with one scale per row (applied once, after the K loop) or bf16. ``math``
-picks the products: ``"fp8"`` (E4M3 x E4M3) or ``"bf16"`` (both tiles taken
-to bf16, exactly, for a bf16 product). The output may be written with its
+with one scale per row or dynamically quantized from floating rows with a
+scale for each 128 input features. Every output-column tile reuses the same
+quantized rows and scales. BF16 products decode weights by tile.
+The output may be written with its
 gate and up halves interleaved, ``out[:, 2j] = gate_j, out[:, 2j + 1] =
 up_j``, the order the SwiGLU row kernels read, and the rows' operand may be
 read in that order while the weight's K axis holds gate rows then up rows.
@@ -133,6 +134,51 @@ def _expanded(scale, out, inner):
 if triton is not None:
 
     @triton.jit
+    def _quantize_activation_groups(
+        A,
+        Q,
+        S,
+        GATHER,
+        ROWS,
+        K: tl.constexpr,
+        STRIDE,
+        HAS_GATHER: tl.constexpr,
+        INTERLEAVED: tl.constexpr,
+        BM: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+        cols = tl.program_id(1) * BK + tl.arange(0, BK)
+        sources = rows
+        if HAS_GATHER:
+            sources = tl.load(GATHER + rows, rows < ROWS, other=0).to(tl.int64)
+        source_cols = cols
+        if INTERLEAVED:
+            source_cols = tl.where(cols < K // 2, 2 * cols, 2 * (cols - K // 2) + 1)
+        mask = (rows[:, None] < ROWS) & (cols[None, :] < K)
+        values = (
+            tl.load(
+                A + sources[:, None] * STRIDE + source_cols[None, :], mask, other=0.0
+            )
+            .to(tl.float32)
+            .reshape(BM, BK // 128, 128)
+        )
+        scales = tl.maximum(tl.max(tl.abs(values), axis=2), 1e-12) / 448.0
+        quantized = tl.clamp(tl.div_rn(values, scales[:, :, None]), -448.0, 448.0)
+        tl.store(
+            Q + rows[:, None] * K + cols[None, :],
+            quantized.reshape(BM, BK).to(tl.float8e4nv),
+            mask,
+        )
+        groups = tl.program_id(1) * (BK // 128) + tl.arange(0, BK // 128)
+        group_count = tl.cdiv(K, 128)
+        tl.store(
+            S + rows[:, None] * group_count + groups[None, :],
+            scales,
+            (rows[:, None] < ROWS) & (groups[None, :] < group_count),
+        )
+
+    @triton.jit
     def _grouped_block_gemm(
         A,
         A_SCALE,
@@ -150,9 +196,9 @@ if triton is not None:
         BLOCKS_N,
         BLOCKS_K,
         COL_TILES,
-        A_FP8: tl.constexpr,
+        ROW_SCALE: tl.constexpr,
         FP8_MATH: tl.constexpr,
-        DYNAMIC: tl.constexpr,
+        GROUP_SCALES: tl.constexpr,
         SOFTWARE_DECODE: tl.constexpr,
         TRANSPOSED: tl.constexpr,
         HAS_GATHER: tl.constexpr,
@@ -232,20 +278,15 @@ if triton is not None:
                 scale = tl.load(
                     W_SCALE + (expert * BLOCKS_N + block_n) * BLOCKS_K + block_k
                 )
-            if DYNAMIC:
-                values = a.to(tl.float32)
-                row_scale = tl.maximum(tl.max(tl.abs(values), 1), 1e-12) / 448.0
-                q = tl.clamp(tl.div_rn(values, row_scale[:, None]), -448.0, 448.0)
-                partial = tl.dot(
-                    q.to(tl.float8e4nv),
-                    w,
-                    out_dtype=tl.float32,
-                    max_num_imprecise_acc=128,
-                )
-                accumulator += partial * (row_scale[:, None] * scale)
-            elif FP8_MATH:
+            if FP8_MATH:
                 partial = tl.dot(a, w, out_dtype=tl.float32, max_num_imprecise_acc=128)
-                accumulator += partial * scale
+                if GROUP_SCALES:
+                    act_scale = tl.load(
+                        A_SCALE + sources * BLOCKS_K + block_k, row_mask, other=0.0
+                    )
+                    accumulator += partial * (act_scale[:, None] * scale)
+                else:
+                    accumulator += partial * scale
             else:
                 if SOFTWARE_DECODE:
                     w = _e4m3(w, False)
@@ -253,7 +294,7 @@ if triton is not None:
                     a.to(tl.bfloat16), w.to(tl.bfloat16), out_dtype=tl.float32
                 )
                 accumulator += partial * scale
-        if A_FP8:
+        if ROW_SCALE:
             # One scale per operand row, constant along K: applied once.
             accumulator *= tl.load(A_SCALE + sources, row_mask, other=0.0)[:, None]
         if INTERLEAVE_OUT:
@@ -334,6 +375,25 @@ def grouped_block_gemm(
         raise ValueError("The addend must be a contiguous [rows, N] tensor")
     if count == 0 or n == 0:
         return out
+    if math == "fp8_dynamic":
+        encoded = rows.new_empty((count, k), dtype=torch.float8_e4m3fn)
+        row_scale = rows.new_empty((count, _blocks(k)), dtype=torch.float32)
+        if k:
+            _quantize_activation_groups[(triton.cdiv(count, 8), triton.cdiv(k, 512))](
+                rows,
+                encoded,
+                row_scale,
+                gather if gather is not None else offsets,
+                count,
+                k,
+                rows.stride(0),
+                gather is not None,
+                interleaved_rows,
+                8,
+                512,
+                num_warps=4,
+            )
+        rows, gather, interleaved_rows = encoded, None, False
     bm = block_rows or (64 if count <= 64 * experts else 128)
     # Measured on an H100 at GLM's shapes (E=288, H=4096, I=2048, 8K tokens):
     # 64-wide column tiles, four stages for a projection, two for an input
@@ -364,9 +424,9 @@ def grouped_block_gemm(
         scale.shape[2] if transposed else scale.shape[1],
         scale.shape[1] if transposed else scale.shape[2],
         col_tiles,
-        A_FP8=a_fp8,
-        FP8_MATH=math == "fp8",
-        DYNAMIC=math == "fp8_dynamic",
+        ROW_SCALE=a_fp8,
+        FP8_MATH=math in ("fp8", "fp8_dynamic"),
+        GROUP_SCALES=math == "fp8_dynamic",
         SOFTWARE_DECODE=software_decode,
         TRANSPOSED=transposed,
         HAS_GATHER=gather is not None,

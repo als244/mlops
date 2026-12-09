@@ -49,6 +49,46 @@ def activation_tiles(x):
     return result
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_dynamic_activation_groups_follow_gathered_logical_columns(interleaved):
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires native E4M3 products")
+    from mlops.kernels.block_fp8 import grouped_block_gemm
+
+    torch.manual_seed(17)
+    # Exercise a short final K group, a partial row tile, a padded stride,
+    # repeated source tokens and different activation ranges in each group.
+    x = torch.randn(47, 324, device="cuda", dtype=torch.bfloat16)[:, :320]
+    x[:, 128:256] *= 0.01
+    gather = torch.randint(0, 47, (27,), device="cuda", dtype=torch.int32)
+    weight = torch.randn(2, 192, 320, device="cuda", dtype=torch.float32)
+    raw, scales = encode(weight)
+    offsets = torch.tensor([0, 17, 27], device="cuda", dtype=torch.int32)
+    out = grouped_block_gemm(
+        x,
+        raw,
+        scales,
+        offsets,
+        gather=gather,
+        interleaved_rows=interleaved,
+        math="fp8_dynamic",
+        out_dtype=torch.float32,
+        block_rows=64,
+        num_stages=2,
+    )
+    rows = x[gather.long()]
+    if interleaved:
+        rows = torch.cat((rows[:, ::2], rows[:, 1::2]), dim=1)
+    rows = activation_tiles(rows)
+    weights = (
+        raw.float()
+        * scales.repeat_interleave(128, 1).repeat_interleave(128, 2)[:, :192, :320]
+    )
+    expected = torch.cat((rows[:17] @ weights[0].T, rows[17:] @ weights[1].T))
+    torch.testing.assert_close(out, expected, atol=0.002, rtol=0.001)
+
+
 @pytest.mark.parametrize("precision", ["bf16", "auto", "auto_block_128"])
 def test_grouped_output_input_gradient_and_master_update(precision):
     if not torch.cuda.is_available():

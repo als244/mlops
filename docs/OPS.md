@@ -1709,9 +1709,10 @@ weights from a master into either container type.
 
 For block-scaled expert banks, pass `compute_precision="auto_block_128"` to
 `mlops.moe` or `expert_lora` to select dynamic activation scales per row and
-128 features on native FP8 GPUs. The grouped GEMM computes each scale from
-the input tile in both forward and input-gradient products. Activation scales
-occupy no separate global buffer. The same setting uses BF16 products on older GPUs.
+128 features on native FP8 GPUs. A quantization kernel writes E4M3 activations
+and one FP32 scale per group. All output tiles of the grouped GEMM reuse these
+buffers in forward and input-gradient products. The same setting uses BF16
+products on older GPUs.
 
 With automatic precision, the builtin grouped projection uses BF16 products
 on GPUs older than SM89. It decodes each E4M3 weight tile in registers as
