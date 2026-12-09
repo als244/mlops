@@ -109,6 +109,8 @@ def expert_lora(
     containers, which a frozen base loaded from an FP8 checkpoint is),
     ``"bf16"``, ``"fp8_current"`` or ``"fp8_block"``; the builtin composition
     uses native block-scaled FP8 on supported GPUs and BF16 tiles on older GPUs.
+    With block-scaled banks, ``"auto_block_128"`` selects the same per-row,
+    128-feature activation scaling as `mlops.moe`, including input gradients.
     """
     if implementation not in ("auto", "builtin", "sonicmoe"):
         raise ValueError(f"unknown expert LoRA implementation {implementation!r}")

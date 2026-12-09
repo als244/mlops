@@ -49,7 +49,7 @@ def activation_tiles(x):
     return result
 
 
-@pytest.mark.parametrize("precision", ["bf16", "auto"])
+@pytest.mark.parametrize("precision", ["bf16", "auto", "auto_block_128"])
 def test_grouped_output_input_gradient_and_master_update(precision):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -65,7 +65,7 @@ def test_grouped_output_input_gradient_and_master_update(precision):
         raw.float()
         * scales.repeat_interleave(128, 1).repeat_interleave(128, 2)[:, :192, :256]
     )
-    native = precision == "auto" and torch.cuda.get_device_capability() >= (8, 9)
+    native = precision != "bf16" and torch.cuda.get_device_capability() >= (8, 9)
     fwd = activation_tiles(x.detach()) if native else x.detach().float()
     bwd = activation_tiles(grad) if native else grad.float()
     expect = torch.cat([fwd[s:t] @ w.T for (s, t), w in zip(ranges, dense)])

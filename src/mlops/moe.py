@@ -75,10 +75,19 @@ def moe(
     containers (``expert_parallel/quack/parameters/fp8.py``, the E4M3 rows and
     transposes with their descales, built once), ``"fp8_block"`` for
     ``BlockFP8Weight`` containers (``mlops/block_fp8.py``), bf16 otherwise.
-    Dispatch declines implementations that cannot honor it.
+    For block-scaled checkpoint weights, ``"auto_block_128"`` requests dynamic
+    activation scales per row and 128 input features on native FP8 devices,
+    with BF16 products on older GPUs. Plain banks paired with a block-scaled
+    bank keep their floating precision.
     """
     flat_rows = h2.numel() // h2.shape[-1]
-    if compute_precision not in (None, "bf16", "fp8_current", "fp8_block"):
+    if compute_precision not in (
+        None,
+        "bf16",
+        "fp8_current",
+        "fp8_block",
+        "auto_block_128",
+    ):
         raise ValueError(f"unsupported compute precision {compute_precision!r}")
     if swiglu_limit is not None:
         swiglu_limit = float(swiglu_limit)

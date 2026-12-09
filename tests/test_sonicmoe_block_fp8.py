@@ -407,6 +407,19 @@ def test_dispatch_follows_block_weights():
     options = {"top_k": TOP_K, "routing_mode": "softmax_then_topk"}
     selected = resolve_implementation("moe", *primals, surface="semantic", **options)
     assert selected.provider == "sonicmoe"
+    grouped = resolve_implementation(
+        "moe",
+        *primals,
+        surface="semantic",
+        compute_precision="auto_block_128",
+        **options,
+    )
+    assert grouped.provider == "builtin"
+    from mlops.providers.sonicmoe import lora as sonic_lora
+
+    assert not sonic_lora.supports(
+        primals[0], *primals[3:5], compute_precision="auto_block_128"
+    )
     from mlops.providers.builtin import moe as builtin_moe
 
     for precision in (None, "fp8_block", "bf16"):

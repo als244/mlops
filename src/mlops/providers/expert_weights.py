@@ -3,10 +3,8 @@
 `QuackFP8Weight` (``expert_parallel/quack/parameters/fp8.py``) holds an
 expert weight's E4M3 rows and transpose with their descales; `BlockFP8Weight`
 (``mlops/block_fp8.py``) its E4M3 values once with a scale per 128x128 block.
-Implementations
-that compute in the weights' dtype take such weights only when asked for
-``compute_precision="bf16"``, dequantizing them per call; by default FP8
-weights mean FP8 math, which only the SonicMoE implementations serve.
+The builtin grouped projection and SonicMoE support block-scaled weights.
+Their native FP8 projections use different activation scale granularities.
 """
 
 from __future__ import annotations
@@ -59,7 +57,12 @@ def has_block_experts(gate, down):
 
 
 def builtin_compute_support(precision, gate, down):
-    if has_block_experts(gate, down) and precision in (None, "fp8_block", "bf16"):
+    if has_block_experts(gate, down) and precision in (
+        None,
+        "fp8_block",
+        "auto_block_128",
+        "bf16",
+    ):
         if any(isinstance(w, _containers()[0]) for w in (gate, down)):
             return "mixed block and row-scaled FP8 banks require distinct compute modes"
         return None

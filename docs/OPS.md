@@ -1707,6 +1707,12 @@ checkpoint blocks directly. One stored matrix serves both projections and input
 gradients; no transposed weight copy is retained. `copy_` publishes updated
 weights from a master into either container type.
 
+For block-scaled expert banks, pass `compute_precision="auto_block_128"` to
+`mlops.moe` or `expert_lora` to select dynamic activation scales per row and
+128 features on native FP8 GPUs. The grouped GEMM computes each scale from
+the input tile in both forward and input-gradient products. Activation scales
+occupy no separate global buffer. The same setting uses BF16 products on older GPUs.
+
 With automatic precision, the builtin grouped projection uses BF16 products
 on GPUs older than SM89. It decodes each E4M3 weight tile in registers as
 the projection consumes it. The same kernel handles input gradients by reading
