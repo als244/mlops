@@ -1,7 +1,9 @@
 """Real CPU cross-compilation, immutable export, and pre-load validation."""
 
+import hashlib
 import json
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
+from triton.runtime.cache import get_cache_key
 from triton.runtime.jit import MockTensor
 
 from mlops.triton_runtime._objects import (
@@ -125,6 +128,30 @@ def test_reject_eager_binary_with_stale_options(exported):
     kernel.hash = "f" * 64
     with pytest.raises(ValueError, match="stale captured"):
         objects.export(selected)
+
+
+def test_eager_cache_from_a_previous_installation(exported, tmp_path):
+    objects, expected, expected_blobs, selected = exported
+    old_path = str(tmp_path / "removed-environment" / "libdevice.10.bc")
+    for kernel in selected.values():
+        kernel.metadata = kernel.metadata._replace(
+            extern_libs=[["libdevice", old_path]]
+        )
+    assert objects.export(selected) == (expected, expected_blobs)
+
+    key, kernel = next(iter(selected.items()))
+    different = tmp_path / "other-libdevice.bc"
+    different.write_bytes(b"different library contents")
+    options = replace(
+        objects._options(kernel.metadata._asdict()),
+        extern_libs={"libdevice": str(different)},
+    )
+    compiled = get_cache_key(
+        kernel.src, objects.backend, options, objects.environment["environment"]
+    )
+    kernel.hash = hashlib.sha256(compiled.encode()).hexdigest()
+    with pytest.raises(ValueError, match="stale captured"):
+        objects.export({key: kernel})
 
 
 def test_typed_values_preserve_collections_and_do_not_import_objects():

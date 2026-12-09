@@ -104,6 +104,7 @@ def _environment(calls, target):
     if (
         knobs.compilation.override
         or knobs.compilation.instrumentation_mode
+        or knobs.nvidia.libdevice_path
         or knobs.runtime.add_stages_inspection_hook is not None
     ):
         raise ValueError("prepared Triton objects do not support compiler overrides")
@@ -195,8 +196,10 @@ class TritonObjects:
             metadata["target"] = metadata["target"].__dict__
             if metadata["target"] != self.target.__dict__:
                 raise ValueError("captured Triton kernel has a different target")
-            expected_libs = self.backend.parse_options({}).extern_libs
-            if tuple(map(tuple, metadata["extern_libs"])) != expected_libs:
+            # Eager caches retain the producing installation's absolute path.
+            # Triton's compile hash below verifies the library name and contents
+            # against the current bundled copy without reading that saved path.
+            if [name for name, _ in metadata["extern_libs"]] != ["libdevice"]:
                 raise ValueError("prepared Triton objects require bundled libdevice")
             if self._compile_hash(kernel.src, metadata) != kernel.hash:
                 raise ValueError("stale captured Triton source/options/environment")
