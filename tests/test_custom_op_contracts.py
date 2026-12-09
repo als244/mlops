@@ -11,6 +11,7 @@ import torch
 import mlops
 from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.lora import grouped as lora_grouped
+from mlops.lora import linear as lora_linear
 from mlops.lora import routing as lora_routing
 from mlops.preparation.packed_sequence import _prepare_op
 from mlops.projected_relative_attention import projected_relative_gqa
@@ -135,6 +136,7 @@ FORWARD_OPERATORS = {
     "sparse_latent_rope_hopper_fwd": sparse_latent_hopper._rope_forward,
     "pooled_topk_builtin_triton": pooled_indexer._select,
     "lora_grouped_linear_fwd": lora_grouped._forward,
+    "lora_projection_add": lora_linear._projection_add,
     "lora_sonicmoe_up_fwd": sonicmoe_lora._up_forward,
     "lora_sonicmoe_down_fwd": sonicmoe_lora._down_forward,
     "lora_route": lora_routing._route,
@@ -771,6 +773,11 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    (
+        "lora_projection_add",
+        lora_linear._projection_add,
+        lambda: (_parameter(2, 7, 28), _parameter(2, 7, 5), _parameter(28, 5), 1.25),
+    ),
     (
         "qwen4_normalized_dot",
         qwen4_normalized_dot._dot,

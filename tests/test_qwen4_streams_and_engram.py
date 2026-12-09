@@ -38,6 +38,36 @@ def test_grouped_zero_centered_norm(dtype, train_gain):
     )
 
 
+@pytest.mark.parametrize("train_gain", (False, True))
+def test_compiled_grouped_norm_with_branch_and_skip_gradients(train_gain):
+    torch.manual_seed(337)
+    dtype = torch.bfloat16
+    x = torch.randn(19, 4, 192, dtype=dtype, device="cuda", requires_grad=True)
+    gain = torch.randn(4, 192, dtype=dtype, device="cuda", requires_grad=train_gain)
+
+    # Exact BF16 integer products and sums isolate the norm derivative from
+    # compiler reassociation of the three incoming branch gradients.
+    def cotangent():
+        return torch.randint(-3, 4, x.shape, device=x.device).to(dtype)
+
+    a, b, c = (cotangent() for _ in range(3))
+
+    def block(x, w, a, b, c):
+        y = grouped_rms_norm(x, w, eps=1e-6, zero_centered=True)
+        return x, y * a, y * b, y * c
+
+    outputs = torch.compile(block, fullgraph=True)(x, gain, a, b, c)
+    normalized = x.float() * (x.float().square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+    y = (normalized * (1.0 + gain.float())).to(dtype)
+    reference = (x, y * a, y * b, y * c)
+    seeds = tuple(cotangent() for _ in outputs)
+    params = (x, gain) if train_gain else (x,)
+    actual = torch.autograd.grad(outputs, params, seeds)
+    expected = torch.autograd.grad(reference, params, seeds)
+    for got, target in zip((*outputs, *actual), (*reference, *expected), strict=True):
+        torch.testing.assert_close(got, target, rtol=0.032, atol=0.065)
+
+
 @pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
 def test_stream_gates(dtype):
     torch.manual_seed(33)

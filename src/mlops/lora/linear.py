@@ -6,7 +6,51 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..dispatch.costs import flop_formula
 from ..modules import _LanguageHeadOperations
+
+
+@torch.library.custom_op("mlops::lora_projection_add", mutates_args=())
+def _projection_add(
+    base: torch.Tensor, inner: torch.Tensor, weight: torch.Tensor, scale: float
+) -> torch.Tensor:
+    from ..kernels.lora_linear import projection_add
+
+    return projection_add(base, inner, weight, scale)
+
+
+@_projection_add.register_fake
+def _fake_projection_add(base, inner, weight, scale):
+    return base.new_empty(base.shape)
+
+
+def _projection_context(ctx, inputs, output):
+    _, inner, weight, ctx.scale = inputs
+    ctx.save_for_backward(
+        inner if ctx.needs_input_grad[2] else None,
+        weight if ctx.needs_input_grad[1] else None,
+    )
+
+
+def _projection_grad(ctx, grad):
+    inner, weight = ctx.saved_tensors
+    dbase = grad if ctx.needs_input_grad[0] else None
+    if inner is None and weight is None:
+        return dbase, None, None, None
+    scaled = grad if ctx.scale == 1.0 else grad * ctx.scale
+    di = scaled @ weight if weight is not None else None
+    dw = None
+    if inner is not None:
+        dw = scaled.reshape(-1, scaled.shape[-1]).T @ inner.reshape(-1, inner.shape[-1])
+    return dbase, di, dw, None
+
+
+_projection_add.register_autograd(_projection_grad, setup_context=_projection_context)
+
+
+@flop_formula(_projection_add)
+def _projection_flops(base, inner, weight, scale, **_kwargs):
+    return base.numel() * (2 * weight.shape[1] + 1 + int(scale != 1.0))
 
 
 class LoRALinear(nn.Module):
@@ -44,17 +88,26 @@ class LoRALinear(nn.Module):
         self._base_reset(self)
         self.reset_lora_parameters()
 
-    def _adapter_update(self, inputs):
+    def _add_adapter(self, inputs, base):
         inner = F.linear(inputs, self.lora_a.to(inputs.dtype))
-        update = F.linear(inner, self.lora_b.to(inputs.dtype))
-        # Avoid a full-size identity copy in the adapter's compiled backward.
-        if self.lora_config.scale != 1.0:
-            update = self.lora_config.scale * update
-        return update
+        weight = self.lora_b.to(inputs.dtype)
+        scale = self.lora_config.scale
+        if (
+            base.is_cuda
+            and base.dtype in (torch.float16, torch.bfloat16)
+            and inner.dtype == weight.dtype == base.dtype
+            and 1 <= weight.shape[1] <= 32
+            and base.is_contiguous()
+            and inner.is_contiguous()
+            and weight.is_contiguous()
+            and torch.cuda.get_device_capability(base.device)[0] >= 8
+        ):
+            return _projection_add(base, inner, weight, scale)
+        update = F.linear(inner, weight)
+        return base + (update if scale == 1.0 else scale * update)
 
     def forward(self, inputs):
-        update = self._adapter_update(inputs)
-        return F.linear(inputs, self.weight, self.bias) + update
+        return self._add_adapter(inputs, F.linear(inputs, self.weight, self.bias))
 
 
 class LoRAHead(_LanguageHeadOperations, LoRALinear):

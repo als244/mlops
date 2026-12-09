@@ -14,6 +14,7 @@ def _forward(
     eps: float,
     zero_centered: bool,
     grad_dtype: torch.dtype | None,
+    fuse_input_gradient: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import triton
 
@@ -42,7 +43,7 @@ def _forward(
 
 
 @_forward.register_fake
-def _fake_forward(x, weight, eps, zero_centered, grad_dtype):
+def _fake_forward(x, weight, eps, zero_centered, grad_dtype, fuse_input_gradient=False):
     return (
         torch.empty_like(x, memory_format=torch.contiguous_format),
         x.new_empty(x.shape[:-1], dtype=torch.float32),
@@ -104,7 +105,7 @@ def _fake_backward(grad, x, weight, rstd, zero_centered, grad_dtype, need_weight
 
 
 def _setup(ctx, inputs, output):
-    x, weight, _, ctx.zero_centered, ctx.grad_dtype = inputs
+    x, weight, _, ctx.zero_centered, ctx.grad_dtype, ctx.fuse_input_gradient = inputs
     ctx.save_for_backward(x, weight, output[1])
     ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(output[1])
@@ -112,10 +113,20 @@ def _setup(ctx, inputs, output):
 
 def _vjp(ctx, grad, _):
     need_weight = ctx.needs_input_grad[1]
+    if ctx.fuse_input_gradient and ctx.zero_centered and not need_weight:
+        # Expose one row reduction to the compiler so surrounding branch and
+        # residual gradients can share its loads and final store.
+        x, weight, rstd = ctx.saved_tensors
+        reciprocal = rstd.unsqueeze(-1)
+        normalized = x.float() * reciprocal
+        scaled = grad.float() * (1.0 + weight.float())
+        correction = (scaled * normalized).mean(-1, keepdim=True)
+        dx = (reciprocal * (scaled - normalized * correction)).to(x.dtype)
+        return dx, None, None, None, None, None
     dx, dw = _backward(
         grad, *ctx.saved_tensors, ctx.zero_centered, ctx.grad_dtype, need_weight
     )
-    return dx, dw if need_weight else None, None, None, None
+    return dx, dw if need_weight else None, None, None, None, None
 
 
 _forward.register_autograd(_vjp, setup_context=_setup)
@@ -152,6 +163,11 @@ def grouped_rms_norm(x, weight, eps=1e-5, *, zero_centered=False):
         and x.shape[-1] <= 16384
     ):
         return _forward(
-            x, weight, float(eps), bool(zero_centered), weight_gradient_dtype()
+            x,
+            weight,
+            float(eps),
+            bool(zero_centered),
+            weight_gradient_dtype(),
+            torch.compiler.is_compiling(),
         )[0]
     return torch_rms_norm(x, weight, eps, zero_centered)

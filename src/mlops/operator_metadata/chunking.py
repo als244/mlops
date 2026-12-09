@@ -120,6 +120,7 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "mhc_post_four_input_grads": ((flat, flat), ()),
         "mhc_post_four_coefficient_grads": ((flat, flat), ()),
         "lora_router_logits": ((flat,), ()),
+        "lora_projection_add": ((same,), ()),
         "lora_router_logits_bwd": ((flat, None), (1,)),
         "lora_route": ((flat, flat), ()),
         "lora_route_bwd": ((flat,), ()),

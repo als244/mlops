@@ -56,7 +56,7 @@ The selector declares its complete result as backward state. The sparse attentio
 
 ## Qwen4 streams and packed lexical memory
 
-`grouped_rms_norm` normalizes the last dimension of `[..., groups, width]` using a `[groups, width]` gain. It shares the tiled RMSNorm reduction and supports zero-centered gains. Frozen gains require only the input gradient in backward. Trainable gains use FP32 partial reductions.
+`grouped_rms_norm` normalizes the last dimension of `[..., groups, width]` using a `[groups, width]` gain. It shares the tiled RMSNorm reduction and supports zero-centered gains. With frozen zero-centered gains, compiled backward exposes the input-gradient reduction so the compiler can fuse upstream gradient sums and a downstream residual addition. Eager backward uses the tiled kernel. Trainable gains use FP32 partial reductions.
 
 The `mlops.qwen4` API implements the decoder's feature-wise sigmoid stream mix, scalar-gated residual injection, and per-stream normalized dot product. The CUDA kernels reduce over groups or features in registers and preserve the checkpoint's activation casts. The lexical convolution fuses sequence-aware dilated depthwise taps, SiLU and residual addition. The hash kernel restarts previous-token history at EOS and packed boundaries. `compress_keys` returns pooled indexer keys, physical block ends and rotary positions in one pass over strided keys. It supports sequences that start inside a physical compression tile.
 

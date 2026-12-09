@@ -92,6 +92,32 @@ def test_dense_matches_merged_weight_gradients(compiled, alpha):
     assert not layer.weight.requires_grad and not layer.bias.requires_grad
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rank,alpha", [(5, 7), (16, 16), (32, 16)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_dense_projection_add_matches_separate_adapter(rank, alpha, dtype):
+    torch.manual_seed(833)
+    base = nn.Linear(41, 153, dtype=dtype, device="cuda")
+    layer = apply_lora(
+        base, LoRAConfig(rank, alpha), targets=[""], trainable_base=["weight", "bias"]
+    )
+    with torch.no_grad():
+        layer.lora_b.normal_(std=0.08)
+    x = torch.randn(3, 17, 41, device="cuda", dtype=dtype, requires_grad=True)
+    out = layer(x)
+    inner = F.linear(x, layer.lora_a.to(dtype))
+    delta = F.linear(inner, layer.lora_b.to(dtype))
+    expected = F.linear(x, layer.weight, layer.bias) + delta * (alpha / rank)
+    seed = torch.randn_like(out)
+    params = (x, layer.weight, layer.bias, layer.lora_a, layer.lora_b)
+    actual_grad = torch.autograd.grad(out, params, seed)
+    expected_grad = torch.autograd.grad(expected, params, seed)
+    tol = 0.016 if dtype == torch.bfloat16 else 0.002
+    torch.testing.assert_close(out, expected, rtol=tol, atol=tol)
+    for a, b in zip(actual_grad, expected_grad, strict=True):
+        torch.testing.assert_close(a, b, rtol=tol, atol=tol)
+
+
 def test_aliases_original_parameters_and_selection_errors():
     model = nn.Module()
     model.first = nn.Linear(9, 7)

@@ -34,6 +34,12 @@ uses the activation dtype. Dropout and merged inference weights are not
 implemented. Save/load the ordinary full state dict after applying the same
 configuration. Factor-only checkpoint export is not part of this interface.
 
+For contiguous BF16 or FP16 projections of rank 1–32 on CUDA compute
+capability 8.0 or newer, the low-rank GEMM adds the base projection before
+storing its output. The kernel appears as `mlops_lora_projection_add` in
+Nsight. Its backward uses the upstream gradient and saves the low-rank input
+for B's gradient and the B factor for the input gradient when each is needed.
+
 ## Language-model heads
 
 `mlops.modules.LanguageModelHead` has ordinary logits `forward` and bounded

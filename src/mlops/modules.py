@@ -26,7 +26,7 @@ class _LanguageHeadOperations:
         else:
             logits = F.linear(hidden, self.weight.to(hidden.dtype))
         if hasattr(self, "lora_config"):
-            logits = logits + self._adapter_update(hidden)
+            logits = self._add_adapter(hidden, logits)
         if self.logit_softcap is not None:
             logits = self.logit_softcap * (logits.float() / self.logit_softcap).tanh()
         return logits
