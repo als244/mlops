@@ -118,6 +118,25 @@ def test_dense_projection_add_matches_separate_adapter(rank, alpha, dtype):
         torch.testing.assert_close(a, b, rtol=tol, atol=tol)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows,width", [(7, 0), (0, 19)])
+def test_empty_low_rank_projection_gradients(rows, width):
+    from mlops.lora.linear import _projection_add
+
+    kwargs = {"dtype": torch.bfloat16, "device": "cuda", "requires_grad": True}
+    base = torch.empty(rows, width, **kwargs)
+    inner = torch.empty(rows, 16, **kwargs)
+    weight = torch.empty(width, 16, **kwargs)
+    result = _projection_add(base, inner, weight, 1.0)
+    expected = base + F.linear(inner, weight)
+    params = (base, inner, weight)
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(result.sum(), params),
+        torch.autograd.grad(expected.sum(), params),
+    )
+
+
 def test_aliases_original_parameters_and_selection_errors():
     model = nn.Module()
     model.first = nn.Linear(9, 7)

@@ -58,7 +58,10 @@ def projection_add(base, inner, weight, scale):
         or base.device != weight.device
     ):
         raise ValueError("incompatible low-rank projection and base tensors")
-    if not (base.is_contiguous() and inner.is_contiguous() and weight.is_contiguous()):
+    # CUDA grid Y admits at most 65,535 output-feature tiles.
+    if triton.cdiv(width, 128) > 65535 or not (
+        base.is_contiguous() and inner.is_contiguous() and weight.is_contiguous()
+    ):
         delta = torch.nn.functional.linear(inner, weight)
         return (base + (delta if scale == 1.0 else delta * scale)).contiguous()
     rows = inner.numel() // rank

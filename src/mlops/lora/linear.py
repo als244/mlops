@@ -41,7 +41,8 @@ def _projection_grad(ctx, grad):
     di = scaled @ weight if weight is not None else None
     dw = None
     if inner is not None:
-        dw = scaled.reshape(-1, scaled.shape[-1]).T @ inner.reshape(-1, inner.shape[-1])
+        flat_inner = inner.reshape(-1, inner.shape[-1])
+        dw = scaled.reshape(flat_inner.shape[0], scaled.shape[-1]).T @ flat_inner
     return dbase, di, dw, None
 
 
