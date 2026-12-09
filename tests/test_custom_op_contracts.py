@@ -44,6 +44,9 @@ fla_hybrid = importlib.import_module("mlops.providers.fla.hybrid")
 fla_split_conv = importlib.import_module("mlops.providers.fla.causal_conv_qkv")
 dsa = importlib.import_module("mlops.providers.builtin.dsa")
 cross_entropy = importlib.import_module("mlops.providers.builtin.cross_entropy")
+selected_attention = importlib.import_module(
+    "mlops.providers.builtin.selected_attention"
+)
 embedding = importlib.import_module("mlops.providers.builtin.embedding")
 flash_attention = importlib.import_module("mlops.providers.builtin.flash_attention")
 gelu = importlib.import_module("mlops.providers.builtin.gelu")
@@ -137,6 +140,7 @@ FORWARD_OPERATORS = {
     "causal_conv_silu_fla_fwd": fla_hybrid._causal_forward_op,
     "causal_conv_silu_qkv_fla_fwd": fla_split_conv._forward,
     "cross_entropy_builtin_triton_fwd": cross_entropy._forward_op,
+    "selected_block_gqa_fwd": selected_attention._fwd,
     "dsa_attention_builtin_sparse_fwd": dsa._attention_forward_op,
     "embedding_builtin_deterministic_fwd": embedding._forward_op,
     "flash_attention_builtin_aten_fwd": flash_attention._forward_op,
@@ -166,6 +170,7 @@ FORWARD_OPERATORS = {
 }
 
 BACKWARD_OPERATORS = {
+    "selected_block_gqa_bwd",
     "dynamic_residual_conv_backward",
     "message_gate_backward_rows",
     "packed_residual_conv_dx",
@@ -225,6 +230,7 @@ BACKWARD_OPERATORS = {
 }
 
 AUXILIARY_OPERATORS = {
+    "select_compressed_blocks": selected_attention.select_compressed_blocks,
     # These backward variants mutate explicit gradient destinations. Their
     # schemas and AOT functionalization are checked by the destination tests.
     "embedding_builtin_deterministic_bwd_accumulate": embedding._accumulate_op,
@@ -748,6 +754,17 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    (
+        "selected_block_gqa",
+        selected_attention._fwd,
+        lambda: (
+            _parameter(1, 13, 4, 32),
+            _parameter(1, 13, 2, 32),
+            _parameter(1, 13, 2, 32),
+            torch.zeros(1, 13, 1, dtype=torch.int32, device="cuda"),
+            4,
+        ),
+    ),
     (
         "normalized_message_gate",
         message_gate._gate,

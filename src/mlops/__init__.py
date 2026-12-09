@@ -41,6 +41,7 @@ from .rms_norm import rms_norm
 from .rope import rope
 from .rope_tables import build_rope_tables
 from .routing import sigmoid_topk
+from .selected_attention import select_compressed_blocks, selected_block_attention
 from .sequence_metadata import prepare_packed_sequence_metadata
 from .swiglu import packed_swiglu, swiglu
 
@@ -80,6 +81,8 @@ __all__ = [
     "prepare_packed_sequence_metadata",
     "rms_norm",
     "rope",
+    "select_compressed_blocks",
+    "selected_block_attention",
     "selection_mask",
     "sigmoid_topk",
     "sparse_latent_attention",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from .addresses import launch_addressable
 from .row_sparse import is_row_sparse
 
 try:
@@ -433,9 +432,7 @@ def _adamw_master_out_raw(
         raise RuntimeError(
             "row-sparse gradient capacity exhausted; increase sparse_gradient_rows"
         )
-    launch_addressable(
-        kernel,
-        (triton.cdiv(parameter.numel(), block),),
+    kernel[(triton.cdiv(parameter.numel(), block),)](
         parameter,
         master_parameter,
         gradient,

@@ -46,6 +46,12 @@ it introduces no public policy or model-specific path. The provider registration
 source changes with the composition, so affected saved Programs and allocation
 profiles must be rebuilt and reprofiled.
 
+## Compressed block selection and grouped-query attention
+
+`select_compressed_blocks` scores already-pooled, normalized keys using the tiled pooled-indexer scorer. It ranks valid complete blocks within each packed sequence, breaks equal scores by physical order, and appends the unfinished causal block. The result stores one int32 start per block and per query. Score scratch is bounded by query tiles.
+
+`selected_block_attention` uses these starts to read the grouped keys and values directly. Its FP16 and BF16 Triton kernel computes online softmax with FP32 accumulators. Backward recomputes probabilities and accumulates key and value gradients in FP32. Both stages avoid materializing gathered key/value tensors for every query. PyTorch provides the CPU and FP32 attention path.
+
 ## KDA and tied-latent sparse attention
 
 `src/mlops/kernels/kda/` contains the adapted FLA chunked algorithm, per-call

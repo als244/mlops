@@ -83,6 +83,8 @@ if triton is not None:
         pool_offsets_ptr=None,
         BOUNDARIES: tl.constexpr = 0,
         TOP_K: tl.constexpr = 0,
+        ends_ptr=None,
+        positions_ptr=None,
     ):
         """Score one [BLOCK_Q, BLOCK_K] tile of queries against pooled keys.
 
@@ -100,7 +102,18 @@ if triton is not None:
         row_ok = row < rows
         pool_ok = pool < n_pools
         position = first_position + row
-        if BOUNDARIES:
+        if ends_ptr is not None:
+            # Already-pooled keys may cross physical tiles in packed batches.
+            end = tl.load(ends_ptr + pool, pool_ok, -1)
+            first = position - tl.load(positions_ptr + row, row_ok, 0)
+            visible = (
+                (end[None, :] >= first[:, None] + POOL - 1)
+                & (end[None, :] <= position[:, None])
+                & row_ok[:, None]
+                & pool_ok[None, :]
+            )
+            active = tl.sum(tl.sum(visible.to(tl.int32), 0), 0) > 0
+        elif BOUNDARIES:
             sequence = _interval(boundaries_ptr, position, BOUNDARIES)
             start = tl.load(boundaries_ptr + sequence, row_ok, other=0)
             stop = tl.load(boundaries_ptr + sequence + 1, row_ok, other=0)
@@ -142,14 +155,17 @@ if triton is not None:
                     mask=row_ok[:, None] & lane_ok[None, :],
                     other=0.0,
                 )
-                weight = (
-                    tl.load(
-                        weights_ptr + row * stride_wt + head * stride_wh,
-                        mask=row_ok,
-                        other=0.0,
-                    ).to(tl.float32)
-                    * head_scale
-                )
+                if weights_ptr is None:
+                    weight = tl.full((BLOCK_Q,), 1.0, tl.float32)
+                else:
+                    weight = (
+                        tl.load(
+                            weights_ptr + row * stride_wt + head * stride_wh,
+                            mask=row_ok,
+                            other=0.0,
+                        ).to(tl.float32)
+                        * head_scale
+                    )
                 if IEEE:
                     logits = tl.dot(queries, tl.trans(keys), input_precision="ieee")
                 else:

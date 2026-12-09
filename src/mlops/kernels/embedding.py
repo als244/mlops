@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from .addresses import launch_addressable
-
 try:
     import triton
     import triton.language as tl
@@ -108,9 +106,7 @@ def embedding_backward_into(
         order = torch.argsort(flat_tokens.long(), stable=True)
         sorted_tokens = flat_tokens.long()[order].contiguous()
         iterations = max(1, (flat_tokens.numel() - 1).bit_length() + 1)
-        launch_addressable(
-            _segment_kernel,
-            (flat_tokens.numel(),),
+        _segment_kernel[(flat_tokens.numel(),)](
             sorted_tokens,
             order,
             flat_grad,
