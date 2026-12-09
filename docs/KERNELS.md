@@ -46,11 +46,31 @@ it introduces no public policy or model-specific path. The provider registration
 source changes with the composition, so affected saved Programs and allocation
 profiles must be rebuilt and reprofiled.
 
+For head-group execution, backward accepts strided views of the saved gate
+and WY matrix. It makes the selected heads contiguous for the FLA kernels.
+The packed sequence boundaries and recurrence tiles cover the full sequence
+for each head group.
+
 ## Compressed block selection and grouped-query attention
 
-`select_compressed_blocks` scores already-pooled, normalized keys using the tiled pooled-indexer scorer. It ranks valid complete blocks within each packed sequence, breaks equal scores by physical order, and appends the unfinished causal block. The result stores one int32 start per block and per query. On CUDA with up to 16,384 pooled keys, the scorer reuses a single FP32 query tile and a second kernel selects starts using the score and physical order together. Its score tile holds at most 1,048,576 elements. Wider pools use the tiled tensor ranking path.
+`select_compressed_blocks` scores pooled, normalized keys and ranks the valid
+complete blocks within each packed sequence. Equal scores prefer the earlier
+physical block. Each query gets an int32 start per selected block and one
+more for its causal tail.
 
-`selected_block_attention` uses these starts to read the grouped keys and values directly. Its FP16 and BF16 Triton kernel computes online softmax with FP32 accumulators. Backward recomputes probabilities and accumulates key and value gradients in FP32. Both stages avoid materializing gathered key/value tensors for every query. PyTorch provides the CPU and FP32 attention path.
+For Qwen4's 512-block selection, the CUDA scorer reuses an FP32 score buffer
+across query tiles, targeting 1,048,576 scores per tile. Up to 8,192 pooled
+keys fit in one ranking pass. For larger pools the kernel ranks groups of
+4,096 keys, keeps each group's best candidates and merges them until the
+final ranking fits. This hierarchical path supports selections of up to
+2,048 blocks.
+
+`selected_block_attention` reads the grouped keys and values at these starts.
+In Nsight, `mlops_selected_block_gqa_forward` computes online softmax with
+FP32 accumulators for FP16 and BF16 inputs. `mlops_selected_block_gqa_backward`
+recomputes probabilities from the saved log-sum-exp and accumulates key and
+value gradients in FP32. Both kernels gather their tiles directly into
+registers. PyTorch provides the CPU and FP32 attention path.
 
 The selector declares its complete result as backward state. The sparse attention forward declares return index 1 (the FP32 log-sum-exp) as compact backward state. Graph compilers can retain the larger activation as well to eliminate forward replay.
 
