@@ -35,7 +35,7 @@ def fla_input_layouts() -> tuple[OperatorInputLayouts, ...]:
         "gated_rms_norm_fla_fwd": (0, 1),
         "gated_rms_norm_fla_bwd": (0, 1, 2),
         "linear_attention_fla_gated_delta_rule_fwd": (0, 1, 2, 3, 4),
-        "linear_attention_fla_gated_delta_rule_bwd": (0, 1, 2, 3, 4, 5),
+        "linear_attention_fla_gated_delta_rule_bwd": (0, 1, 2, 3, 4, 5, 8, 9),
     }
     return tuple(
         OperatorInputLayouts(
