@@ -128,6 +128,7 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "lora_assignment_layout": ((local, None, local), (1,)),
         "lora_dispatch": ((local,), ()),
         "lora_dispatch_bwd": ((flat,), ()),
+        "block_fp8_grouped_projection": ((local,), ()),
         "lora_grouped_linear_fwd": ((local,), ()),
         "lora_grouped_linear_bwd": ((local, None), (1,)),
         "lora_grouped_linear_bwd_accumulate": ((local, None), (1,)),

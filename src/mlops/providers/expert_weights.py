@@ -50,3 +50,17 @@ def dequantize_expert_weights(w13_experts, w2_experts, *, dtype):
         weight.dequantize(dtype=dtype) if isinstance(weight, _containers()) else weight
         for weight in (w13_experts, w2_experts)
     )
+
+
+def has_block_experts(gate, down):
+    from ..block_fp8 import BlockFP8Weight
+
+    return isinstance(gate, BlockFP8Weight) or isinstance(down, BlockFP8Weight)
+
+
+def builtin_compute_support(precision, gate, down):
+    if has_block_experts(gate, down) and precision in (None, "fp8_block", "bf16"):
+        if any(isinstance(w, _containers()[0]) for w in (gate, down)):
+            return "mixed block and row-scaled FP8 banks require distinct compute modes"
+        return None
+    return bf16_compute_support(precision, gate, down)

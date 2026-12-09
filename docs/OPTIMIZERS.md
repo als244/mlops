@@ -56,6 +56,21 @@ dense compute weight in one launch per parameter with a host step counter.
 The scale can change between calls. A zero learning rate preserves the master
 and moments and refreshes any requested compute copy from its master.
 
+### Block-scaled FP8 compute weights
+
+`mlops.requantize_block_fp8(master)` accepts a floating matrix or a batch of
+matrices with shape `[..., M, N]`. It returns E4M3 values with the same shape
+and FP32 scales of shape `[..., ceil(M / 128), ceil(N / 128)]`. Each scale
+is the largest absolute master value in the corresponding block divided by
+448, with a floor of `1e-12`. Each encoded value is the corresponding master
+value divided by its scale, clamped to the finite E4M3 range and rounded to
+nearest. Edge blocks use their valid entries.
+
+Pass a `BlockFP8Weight` in `compute_weights` to have AdamW encode its updated
+master with this operation at each step. The gradient, master and moment
+dtypes follow the optimizer configuration. A frozen compute weight retains
+its checkpoint values and scales.
+
 ### Settings a step can change
 
 `lr`, `betas`, `eps` and `weight_decay` are each accepted as a plain number or

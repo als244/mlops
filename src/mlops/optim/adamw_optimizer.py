@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from ..providers.builtin.adamw import Rounding, adamw_
 from ..providers.builtin.fused_adamw import fused_adamw_
@@ -140,7 +141,8 @@ class AdamW(torch.optim.Optimizer):
     ) -> None:
         opt_state_dtype = resolve_dtype(group["opt_state_dtype"], parameter)
         state["step"] = torch.zeros(
-            (), dtype=torch.int64,
+            (),
+            dtype=torch.int64,
             device=parameter.device if group["_device_step"] else "cpu",
         )
         state["exp_avg"] = torch.zeros_like(parameter, dtype=opt_state_dtype)
@@ -213,7 +215,8 @@ class AdamW(torch.optim.Optimizer):
                     self._initialize_parameter_state(parameter, group, state)
                 weight = compute_weights.get(parameter) if compute_weights else None
                 dense_output = weight is not None and (
-                    weight.shape == parameter.shape
+                    not is_traceable_wrapper_subclass(weight)
+                    and weight.shape == parameter.shape
                     and weight.is_contiguous()
                     and weight.device == parameter.device
                     and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -275,27 +278,37 @@ class AdamW(torch.optim.Optimizer):
             }
             states = {
                 key: (
-                    {name: value for name, value in entries.items()
-                     if name not in {"exp_avg", "exp_avg_sq", "step"}}
-                    if key in parameter_keys else entries
+                    {
+                        name: value
+                        for name, value in entries.items()
+                        if name not in {"exp_avg", "exp_avg_sq", "step"}
+                    }
+                    if key in parameter_keys
+                    else entries
                 )
                 for key, entries in incoming["state"].items()
             }
             return {**incoming, "state": states}
 
         def restore(_optimizer):
-            for group, source in zip(self.param_groups, saved["param_groups"], strict=True):
-                for parameter, key in zip(group["params"], source["params"], strict=True):
+            for group, source in zip(
+                self.param_groups, saved["param_groups"], strict=True
+            ):
+                for parameter, key in zip(
+                    group["params"], source["params"], strict=True
+                ):
                     entries = saved["state"].get(key, {})
                     for name in ("exp_avg", "exp_avg_sq", "step"):
                         if name not in entries:
                             continue
                         dtype = (
-                            torch.int64 if name == "step" else
-                            resolve_dtype(group["opt_state_dtype"], parameter)
+                            torch.int64
+                            if name == "step"
+                            else resolve_dtype(group["opt_state_dtype"], parameter)
                         )
                         device = (
-                            "cpu" if name == "step" and not group["_device_step"]
+                            "cpu"
+                            if name == "step" and not group["_device_step"]
                             else parameter.device
                         )
                         self.state[parameter][name] = entries[name].to(

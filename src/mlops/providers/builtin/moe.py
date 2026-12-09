@@ -9,7 +9,12 @@ from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
 from ...kernels.moe_router import current_route_weight_precision
-from ..expert_weights import bf16_compute_support, dequantize_expert_weights
+from ..expert_weights import (
+    bf16_compute_support,
+    builtin_compute_support,
+    dequantize_expert_weights,
+    has_block_experts,
+)
 from ..moe_common import (
     backward_routed,
     forward_routed,
@@ -36,8 +41,9 @@ def supports(
     compute_precision=None,
     **_kwargs,
 ):
-    del surface, routing_mode, router_bias, n_group, topk_group, routed_scaling
-    refusal = bf16_compute_support(compute_precision, w13_experts, w2_experts)
+    del routing_mode, router_bias, n_group, topk_group, routed_scaling
+    support = builtin_compute_support if surface == "semantic" else bf16_compute_support
+    refusal = support(compute_precision, w13_experts, w2_experts)
     if refusal is not None:
         return SupportResult.no(refusal)
     tensors = (h2, residual, router_weight, w13_experts, w2_experts)
@@ -493,12 +499,6 @@ def apply(
     compute_precision=None,
     swiglu_limit=None,
 ):
-    refusal = bf16_compute_support(compute_precision, w13_experts, w2_experts)
-    if refusal is not None:
-        raise ValueError(refusal)
-    w13_experts, w2_experts = dequantize_expert_weights(
-        w13_experts, w2_experts, dtype=h2.dtype
-    )
     from ...moe import _production_shared_base
 
     rows = h2.numel() // h2.shape[-1]
@@ -516,6 +516,31 @@ def apply(
         shared_gate_weight,
         shared_mode,
         swiglu_limit,
+    )
+    if has_block_experts(w13_experts, w2_experts):
+        from ...lora.experts import grouped_experts
+
+        return grouped_experts(
+            h2,
+            base,
+            router_weight,
+            w13_experts,
+            w2_experts,
+            top_k=top_k,
+            routing_mode=routing_mode,
+            router_bias=router_bias,
+            n_group=n_group,
+            topk_group=topk_group,
+            routed_scaling=routed_scaling,
+            lengths=lengths,
+            swiglu_limit=swiglu_limit,
+            compute_precision=compute_precision,
+        )
+    refusal = bf16_compute_support(compute_precision, w13_experts, w2_experts)
+    if refusal is not None:
+        raise ValueError(refusal)
+    w13_experts, w2_experts = dequantize_expert_weights(
+        w13_experts, w2_experts, dtype=h2.dtype
     )
     outputs = _forward_op(
         h2,

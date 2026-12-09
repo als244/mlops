@@ -1692,9 +1692,9 @@ Weight storage and GEMM precision are separate choices:
 | `compute_precision` | Expert computation and weight handling |
 |---|---|
 | `None` | Use the weight container's default: current-scaled FP8 for `QuackFP8Weight`, block-scaled FP8 for `BlockFP8Weight`, BF16 otherwise |
-| `"bf16"` | BF16 GEMMs; FP8 containers are dequantized per call |
+| `"bf16"` | BF16 GEMMs. The builtin block-FP8 path decodes weight tiles inside each projection |
 | `"fp8_current"` | SM90 SonicMoE E4M3 GEMMs with per-row scales for weights, routed activations and cotangents; plain BF16 weights are quantized per call |
-| `"fp8_block"` | SM90 SonicMoE E4M3 GEMMs with 128×128 weight-block scales and per-row activation/cotangent scales; plain BF16 weights are quantized per call |
+| `"fp8_block"` | Native block-scaled E4M3 products. SonicMoE on SM90 uses per-row activation and cotangent scales. The builtin provider on SM89 and newer quantizes each activation or cotangent row in groups of 128 features |
 
 `QuackFP8Weight` stores weight rows and their transpose, each with a descale
 per row. Build W13 with `QuackFP8Weight.quantize(weight, interleaved=True)` and
@@ -1706,6 +1706,13 @@ per 128×128 block. Construct it with `BlockFP8Weight.quantize(weight)` or use
 checkpoint blocks directly. One stored matrix serves both projections and input
 gradients; no transposed weight copy is retained. `copy_` publishes updated
 weights from a master into either container type.
+
+With automatic precision, the builtin grouped projection uses BF16 products
+on GPUs older than SM89. It decodes each E4M3 weight tile in registers as
+the projection consumes it. The same kernel handles input gradients by reading
+the stored blocks in the other direction. Weight gradients use the original
+floating activations and cotangents. The generic matrix encoder is documented
+under [block-scaled FP8 compute weights](OPTIMIZERS.md#block-scaled-fp8-compute-weights).
 
 Weight gradients use the logical dtype and `nn.Linear` row order, subject to
 [weight-gradient precision requests](DISPATCH.md#weight-gradient-precision).
@@ -2273,3 +2280,11 @@ loss = lora_head_loss(
 
 Call this operation from the head module selected for LoRA. Merely replacing
 a Linear's forward does not change callers that read its weight directly.
+
+
+### Scaled FP8 embedding lookup
+
+`mlops.scaled_fp8_embedding(tokens, weight, scale)` gathers from a frozen,
+contiguous E4M3 table and returns `[*tokens.shape, weight.shape[1]]` in the
+shared scale's dtype. The CUDA kernel reads and rescales only the selected
+rows, including when the table is backed by CUDA-registered host pages.

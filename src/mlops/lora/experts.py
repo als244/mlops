@@ -3,8 +3,14 @@
 import torch
 from torch import nn
 
-from ..providers.expert_weights import bf16_compute_support, dequantize_expert_weights
+from ..block_fp8 import BlockFP8Weight
+from ..providers.expert_weights import (
+    builtin_compute_support,
+    dequantize_expert_weights,
+    has_block_experts,
+)
 from ..swiglu import swiglu
+from .block_projection import block_projection
 from .grouped import grouped_linear
 from .routing import (
     combine_rows,
@@ -43,9 +49,16 @@ def reset_factors(module):
         nn.init.zeros_(b)
 
 
-def _project(x, weight, a, b, offsets, scale):
+def _project(x, weight, factors, offsets, scale, precision):
+    base = (
+        block_projection(x, weight, offsets, precision)
+        if isinstance(weight, BlockFP8Weight)
+        else grouped_linear(x, weight, offsets)
+    )
+    if factors is None:
+        return base
+    a, b = factors
     low = grouped_linear(x, a.to(x.dtype), offsets)
-    base = grouped_linear(x, weight, offsets)
     adapter = grouped_linear(low, b.to(x.dtype), offsets)
     if isinstance(scale, (int, float)) and scale == 1:
         return base + adapter
@@ -95,7 +108,7 @@ def expert_lora(
     own precision (FP8 for ``QuackFP8Weight`` or ``BlockFP8Weight``
     containers, which a frozen base loaded from an FP8 checkpoint is),
     ``"bf16"``, ``"fp8_current"`` or ``"fp8_block"``; the builtin composition
-    dequantizes containers and computes in bf16.
+    uses native block-scaled FP8 on supported GPUs and BF16 tiles on older GPUs.
     """
     if implementation not in ("auto", "builtin", "sonicmoe"):
         raise ValueError(f"unknown expert LoRA implementation {implementation!r}")
@@ -139,10 +152,48 @@ def expert_lora(
                 **options,
             )
 
-    refusal = bf16_compute_support(compute_precision, gate_up, down)
+    return grouped_experts(
+        hidden,
+        residual,
+        router_weight,
+        gate_up,
+        down,
+        gate_factors=(a13, b13),
+        down_factors=(a2, b2),
+        top_k=top_k,
+        routing_mode=routing_mode,
+        scale=scale,
+        compute_precision=compute_precision,
+        **options,
+    )
+
+
+def grouped_experts(
+    hidden,
+    residual,
+    router_weight,
+    gate_up,
+    down,
+    *,
+    top_k,
+    routing_mode,
+    gate_factors=None,
+    down_factors=None,
+    scale=1.0,
+    router_bias=None,
+    n_group=1,
+    topk_group=1,
+    routed_scaling=1.0,
+    lengths=None,
+    swiglu_limit=None,
+    compute_precision=None,
+):
+    """Grouped routing with optional expert adapters and native block-scaled banks."""
+    refusal = builtin_compute_support(compute_precision, gate_up, down)
     if refusal is not None:
         raise ValueError(f"the builtin expert LoRA composition: {refusal}")
-    gate_up, down = dequantize_expert_weights(gate_up, down, dtype=hidden.dtype)
+    if not has_block_experts(gate_up, down):
+        gate_up, down = dequantize_expert_weights(gate_up, down, dtype=hidden.dtype)
     flat = hidden.reshape(-1, hidden.shape[-1])
     logits = routing_logits(flat, router_weight)
     weights, ids = routing(
@@ -159,10 +210,10 @@ def expert_lora(
         logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
     )
     x = dispatch_rows(flat, order, slots)
-    h13 = _project(x, gate_up, a13, b13, offsets, scale)
+    h13 = _project(x, gate_up, gate_factors, offsets, scale, compute_precision)
     gate, up = h13.chunk(2, -1)
     activated = swiglu(gate, up, limit=swiglu_limit)
-    y = _project(activated, down, a2, b2, offsets, scale)
+    y = _project(activated, down, down_factors, offsets, scale, compute_precision)
     output = combine_rows(
         y, order, slots, weights, residual.reshape_as(flat).contiguous()
     )

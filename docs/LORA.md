@@ -90,7 +90,10 @@ the activation itself is not saved, and the LoRA scale is folded into the
 small `B` factors. `compute_precision` means what it means
 for `mlops.moe` (see [OPS.md](OPS.md)): a frozen base held as
 `QuackFP8Weight` or `BlockFP8Weight` containers, as loaded from an FP8
-checkpoint, runs both projections and their row gradients in FP8.
+checkpoint, can run both projections and their row gradients in FP8. The
+builtin grouped path uses native block-scaled products on SM89 and newer
+and tiled BF16 products on older CUDA GPUs. Adapter projections follow
+the model activation dtype.
 
 The separate [expert-parallel modules](EXPERT_PARALLEL.md) provide
 `QuackMoELoRA` and `TEMoELoRA` with their own communication and factor-precision

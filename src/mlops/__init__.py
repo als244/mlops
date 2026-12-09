@@ -2,6 +2,7 @@
 
 from . import optim as optim
 from . import qwen4 as qwen4
+from .block_fp8 import requantize_block_fp8
 from .causal_conv import causal_conv_silu, causal_conv_silu_qkv
 from .cross_entropy import cross_entropy
 from .dispatch.context import apply_environment_overrides
@@ -17,7 +18,7 @@ from .dsa_indexer import (
     selection_mask,
     topk_indices,
 )
-from .embedding import embedding
+from .embedding import embedding, scaled_fp8_embedding
 from .flash_attention import flash_attention
 from .gated_rms_norm import gated_rms_norm
 from .gelu import gelu
@@ -82,8 +83,10 @@ __all__ = [
     "partial_rope",
     "pooled_topk",
     "prepare_packed_sequence_metadata",
+    "requantize_block_fp8",
     "rms_norm",
     "rope",
+    "scaled_fp8_embedding",
     "select_compressed_blocks",
     "selected_block_attention",
     "selection_mask",

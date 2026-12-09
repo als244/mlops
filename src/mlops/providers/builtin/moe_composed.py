@@ -35,7 +35,11 @@ from ...kernels.swiglu import (
     swiglu_packed_forward,
 )
 from ...moe import _production_shared_base
-from ..expert_weights import bf16_compute_support, dequantize_expert_weights
+from ..expert_weights import (
+    bf16_compute_support,
+    dequantize_expert_weights,
+    has_block_experts,
+)
 from ..moe_common import (
     add_router_input_gradient_,
     requested,
@@ -819,6 +823,29 @@ def apply(
     compute_precision=None,
     swiglu_limit=None,
 ):
+    if has_block_experts(w13_experts, w2_experts):
+        from .moe import apply as grouped
+
+        return grouped(
+            h2,
+            residual,
+            router_weight,
+            w13_experts,
+            w2_experts,
+            top_k=top_k,
+            routing_mode=routing_mode,
+            router_bias=router_bias,
+            n_group=n_group,
+            topk_group=topk_group,
+            routed_scaling=routed_scaling,
+            lengths=lengths,
+            shared_w13=shared_w13,
+            shared_w2=shared_w2,
+            shared_gate_weight=shared_gate_weight,
+            shared_mode=shared_mode,
+            compute_precision=compute_precision,
+            swiglu_limit=swiglu_limit,
+        )
     refusal = bf16_compute_support(compute_precision, w13_experts, w2_experts)
     if refusal is not None:
         raise ValueError(refusal)

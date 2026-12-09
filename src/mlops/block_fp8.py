@@ -9,7 +9,8 @@ over ``in``) and the input gradient (reducing over ``out``): unlike
 order, a gate/up weight's gate rows then its up rows. With such weights
 ``mlops.moe`` and ``expert_lora`` compute the experts' GEMMs in E4M3
 (``compute_precision="fp8_block"``, the default for them; the grouped GEMM is
-``kernels/block_fp8.py``); ``"bf16"`` dequantizes them per call.
+``kernels/block_fp8.py``). The builtin provider can also decode weight tiles
+for BF16 products.
 
 The logical dtype describes returned gradients. `quantize` and `dequantize`
 differentiate straight through, as `QuackFP8Weight`'s do.
@@ -23,11 +24,48 @@ from .kernels.block_fp8 import dequantize_blocks, quantize_blocks
 COMPONENTS = ("_data", "_scale")
 
 
+@torch.library.custom_op("mlops::requantize_block_fp8", mutates_args=())
+def requantize_block_fp8(master: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode a floating master [..., M, N] as E4M3 plus FP32 128x128 scales.
+
+    Each call derives fresh scales from the current master. Incomplete edge
+    blocks use their valid entries. Leading dimensions enumerate independent
+    matrices. Both outputs are detached compute-weight storage.
+    """
+    return quantize_blocks(master)
+
+
+@requantize_block_fp8.register_fake
+def _requantize_fake(master):
+    if master.ndim < 2 or master.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("block FP8 requires floating matrices of rank two or greater")
+    m, n = master.shape[-2:]
+    return (
+        master.new_empty(master.shape, dtype=torch.float8_e4m3fn),
+        master.new_empty(
+            (*master.shape[:-2], -(-m // 128), -(-n // 128)), dtype=torch.float32
+        ),
+    )
+
+
+def _storage_only(ctx, inputs, output):
+    ctx.mark_non_differentiable(*output)
+
+
+requantize_block_fp8.register_autograd(
+    lambda ctx, *grad: None, setup_context=_storage_only
+)
+
+
 class _Quantize(torch.autograd.Function):
     @staticmethod
     def forward(ctx, weight, dtype):
         return BlockFP8Weight(
-            *quantize_blocks(weight.detach()),
+            *requantize_block_fp8(weight.detach()),
             dtype=weight.dtype if dtype is None else dtype,
         )
 
@@ -121,7 +159,7 @@ class BlockFP8Weight(torch.Tensor):
                     source.components()
                     if isinstance(source, cls)
                     # Publication from a master: quantized as at init.
-                    else quantize_blocks(source)
+                    else requantize_block_fp8(source.detach())
                 )
                 for target, value in zip(destination.components(), values):
                     target.copy_(value)
@@ -153,4 +191,4 @@ class BlockFP8Weight(torch.Tensor):
         )
 
 
-__all__ = ["BlockFP8Weight"]
+__all__ = ["BlockFP8Weight", "requantize_block_fp8"]

@@ -22,6 +22,8 @@ read in that order while the weight's K axis holds gate rows then up rows.
 
 from __future__ import annotations
 
+from math import prod
+
 import torch
 
 try:
@@ -43,6 +45,7 @@ def scale_shape(experts, out, inner):
 
 
 if triton is not None:
+    from .groupwise_experts import _e4m3
 
     @triton.jit
     def _quantize_blocks(X, Q, S, OUT, IN, BLOCKS_OUT, BLOCKS_IN):
@@ -61,13 +64,15 @@ if triton is not None:
 
 
 def quantize_blocks(weight):
-    """``(data, scale)`` of ``weight [E, out, in]`` (bf16 or fp32): E4M3 values
-    and the FP32 scale of each 128x128 block, ``amax / 448`` (at least
-    1e-12); by a kernel on CUDA from compute capability 8.9, where Triton has
-    E4M3, elsewhere by the same equations."""
-    if weight.ndim != 3:
-        raise ValueError("Expected an [experts, out, in] weight")
-    experts, out, inner = weight.shape
+    """Quantize matrices on their final two axes into E4M3 and FP32 block scales."""
+    if weight.ndim < 2 or weight.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        raise ValueError("block FP8 requires floating matrices of rank two or greater")
+    batch, (out, inner) = weight.shape[:-2], weight.shape[-2:]
+    experts = prod(batch)
     if (
         weight.is_cuda
         and triton is not None
@@ -78,19 +83,30 @@ def quantize_blocks(weight):
             source.shape, dtype=torch.float8_e4m3fn, device=source.device
         )
         scale = torch.empty(
-            scale_shape(experts, out, inner), dtype=torch.float32, device=source.device
+            (*batch, _blocks(out), _blocks(inner)),
+            dtype=torch.float32,
+            device=source.device,
         )
         if source.numel():
-            _quantize_blocks[scale.shape](
-                source, data, scale, out, inner, scale.shape[1], scale.shape[2]
+            _quantize_blocks[scale_shape(experts, out, inner)](
+                source, data, scale, out, inner, _blocks(out), _blocks(inner)
             )
         return data, scale
-    value = weight.float()
+    if not weight.numel():
+        return (
+            torch.empty_like(weight, dtype=torch.float8_e4m3fn),
+            weight.new_empty(
+                (*batch, _blocks(out), _blocks(inner)), dtype=torch.float32
+            ),
+        )
+    value = weight.float().reshape(experts, out, inner)
     padded = _padded(value)
     blocks = padded.view(experts, padded.shape[1] // BLOCK, BLOCK, -1, BLOCK)
     scale = (blocks.abs().amax(dim=(2, 4)) / E4M3_MAX).clamp_min(1e-12)
     data = (value / _expanded(scale, out, inner)).clamp(-E4M3_MAX, E4M3_MAX)
-    return data.to(torch.float8_e4m3fn), scale
+    return data.to(torch.float8_e4m3fn).reshape(weight.shape), scale.reshape(
+        *batch, _blocks(out), _blocks(inner)
+    )
 
 
 def dequantize_blocks(data, scale, *, dtype=torch.float32):
@@ -136,6 +152,8 @@ if triton is not None:
         COL_TILES,
         A_FP8: tl.constexpr,
         FP8_MATH: tl.constexpr,
+        DYNAMIC: tl.constexpr,
+        SOFTWARE_DECODE: tl.constexpr,
         TRANSPOSED: tl.constexpr,
         HAS_GATHER: tl.constexpr,
         HAS_C: tl.constexpr,
@@ -214,13 +232,27 @@ if triton is not None:
                 scale = tl.load(
                     W_SCALE + (expert * BLOCKS_N + block_n) * BLOCKS_K + block_k
                 )
-            if FP8_MATH:
+            if DYNAMIC:
+                values = a.to(tl.float32)
+                row_scale = tl.maximum(tl.max(tl.abs(values), 1), 1e-12) / 448.0
+                q = tl.clamp(tl.div_rn(values, row_scale[:, None]), -448.0, 448.0)
+                partial = tl.dot(
+                    q.to(tl.float8e4nv),
+                    w,
+                    out_dtype=tl.float32,
+                    max_num_imprecise_acc=128,
+                )
+                accumulator += partial * (row_scale[:, None] * scale)
+            elif FP8_MATH:
                 partial = tl.dot(a, w, out_dtype=tl.float32, max_num_imprecise_acc=128)
+                accumulator += partial * scale
             else:
+                if SOFTWARE_DECODE:
+                    w = _e4m3(w, False)
                 partial = tl.dot(
                     a.to(tl.bfloat16), w.to(tl.bfloat16), out_dtype=tl.float32
                 )
-            accumulator += partial * scale
+                accumulator += partial * scale
         if A_FP8:
             # One scale per operand row, constant along K: applied once.
             accumulator *= tl.load(A_SCALE + sources, row_mask, other=0.0)[:, None]
@@ -275,7 +307,8 @@ def grouped_block_gemm(
     ``interleave_out`` writes the gate and up halves of N side by side;
     ``interleaved_rows`` reads ``rows`` with them side by side while the
     weight's K axis holds gate rows then up rows. ``math`` is ``"fp8"`` (both
-    operands E4M3) or ``"bf16"``. ``block_rows``, ``block_cols`` (64 or 128),
+    operands E4M3), ``"fp8_dynamic"`` (quantize input rows per 128 features),
+    or ``"bf16"``. ``block_rows``, ``block_cols`` (64 or 128),
     ``num_warps`` and ``num_stages`` override the launch configuration.
     """
     if triton is None:
@@ -286,8 +319,10 @@ def grouped_block_gemm(
     a_fp8 = rows.dtype == torch.float8_e4m3fn
     if a_fp8 != (row_scale is not None):
         raise ValueError("E4M3 rows need their row scales; bf16 rows take none")
-    if math not in ("fp8", "bf16"):
-        raise ValueError(f"math must be 'fp8' or 'bf16', not {math!r}")
+    if math not in ("fp8", "fp8_dynamic", "bf16"):
+        raise ValueError(f"unsupported grouped block math {math!r}")
+    if math == "fp8_dynamic" and a_fp8:
+        raise ValueError("dynamic FP8 math takes unquantized rows")
     if math == "fp8" and not a_fp8:
         raise ValueError("fp8 math needs E4M3 rows")
     if rows.shape[1] != k or rows.stride(1) != 1:
@@ -309,11 +344,14 @@ def grouped_block_gemm(
     tiles = tile_offsets(offsets, bm)
     col_tiles = triton.cdiv(n, bn)
     grid = ((triton.cdiv(count, bm) + experts) * col_tiles,)
+    software_decode = math == "bf16" and torch.cuda.get_device_capability(
+        rows.device
+    ) < (8, 9)
     _grouped_block_gemm[grid](
         rows,
         row_scale if row_scale is not None else rows,
         gather if gather is not None else offsets,
-        data,
+        data.view(torch.uint8) if software_decode else data,
         scale,
         addend if addend is not None else out,
         out,
@@ -328,6 +366,8 @@ def grouped_block_gemm(
         col_tiles,
         A_FP8=a_fp8,
         FP8_MATH=math == "fp8",
+        DYNAMIC=math == "fp8_dynamic",
+        SOFTWARE_DECODE=software_decode,
         TRANSPOSED=transposed,
         HAS_GATHER=gather is not None,
         HAS_C=addend is not None,
