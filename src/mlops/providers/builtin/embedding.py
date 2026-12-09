@@ -8,7 +8,8 @@ from ...dispatch import logical_costs as logical
 from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
-from ...kernels.embedding import embedding_backward
+from ...kernels.embedding import embedding_backward, embedding_backward_into
+from ...kernels.row_sparse import is_row_sparse
 
 
 def _supports(tokens, weight, *, surface, **_kwargs):
@@ -76,6 +77,52 @@ def _backward_fake(tokens, grad_output, num_embeddings, weight_grad_dtype):
         (num_embeddings, grad_output.shape[-1]),
         dtype=grad_output.dtype if weight_grad_dtype is None else weight_grad_dtype,
     )
+
+
+@torch.library.custom_op(
+    "mlops::embedding_builtin_deterministic_bwd_accumulate",
+    mutates_args=("destinations",),
+)
+def _accumulate_op(
+    tokens: torch.Tensor,
+    grad_output: torch.Tensor,
+    num_embeddings: int,
+    weight_grad_dtype: torch.dtype | None,
+    destinations: list[torch.Tensor],
+    output_indices: list[int],
+    contract_version: int,
+) -> torch.Tensor:
+    if contract_version != 1 or output_indices != [0] or len(destinations) != 1:
+        raise ValueError("invalid embedding gradient destination contract")
+    destination = destinations[0]
+    shape = (num_embeddings, grad_output.shape[-1])
+    sparse = is_row_sparse(destination, shape)
+    if destination.shape != shape and not sparse:
+        raise ValueError("embedding gradient destination shape mismatch")
+    embedding_backward_into(tokens, grad_output, destination, sparse=sparse)
+    if sparse and destination[-1, 0].view(torch.int32).item():
+        raise RuntimeError(
+            "row-sparse gradient capacity exhausted; increase sparse_gradient_rows"
+        )
+    return grad_output.new_empty(0)
+
+
+@_accumulate_op.register_fake
+def _accumulate_fake(
+    tokens,
+    grad_output,
+    num_embeddings,
+    weight_grad_dtype,
+    destinations,
+    output_indices,
+    contract_version,
+):
+    return grad_output.new_empty(0)
+
+
+@flop_formula(_accumulate_op)
+def _accumulate_flops(tokens, grad_output, num_embeddings, *_args, **kwargs):
+    return _backward_flops(tokens, grad_output, num_embeddings)
 
 
 @flop_formula(_forward_op)

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import torch
 
+from .addresses import launch_addressable
+from .row_sparse import is_row_sparse
+
 try:
     import triton
     import triton.language as tl
@@ -18,6 +21,7 @@ _FLOAT_DTYPES = {torch.bfloat16, torch.float16, torch.float32}
 
 
 if triton is not None:
+    from .row_sparse import read_gradient
 
     @triton.jit
     def _rounded(value, dtype: tl.constexpr, STOCHASTIC: tl.constexpr, bits):
@@ -66,6 +70,8 @@ if triton is not None:
         weight_decay,
         decay_factor,
         salt,
+        SPARSE_WIDTH: tl.constexpr,
+        SPARSE_SLOTS: tl.constexpr,
         FUSE_SCALE_AND_COPY: tl.constexpr,
         HOST_STEP: tl.constexpr,
         MAXIMIZE: tl.constexpr,
@@ -73,9 +79,11 @@ if triton is not None:
         STATE_STOCHASTIC: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < size
-        gradient_f32 = tl.load(gradient + offsets, mask=mask, other=0).to(tl.float32)
+        gradient_f32 = read_gradient(
+            gradient, offsets, mask, SPARSE_WIDTH, SPARSE_SLOTS
+        )
         if FUSE_SCALE_AND_COPY:
             # Match the FP32 store of a separate gradient multiply before AdamW.
             gradient_f32 = libdevice.mul_rn(gradient_f32, gradient_scale)
@@ -219,6 +227,8 @@ if triton is not None:
         weight_decay,
         decay_factor,
         salt,
+        SPARSE_WIDTH: tl.constexpr,
+        SPARSE_SLOTS: tl.constexpr,
         FUSE_SCALE_AND_COPY: tl.constexpr,
         HOST_STEP: tl.constexpr,
         MAXIMIZE: tl.constexpr,
@@ -226,9 +236,11 @@ if triton is not None:
         STATE_STOCHASTIC: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < size
-        gradient_f32 = tl.load(gradient + offsets, mask=mask, other=0).to(tl.float32)
+        gradient_f32 = read_gradient(
+            gradient, offsets, mask, SPARSE_WIDTH, SPARSE_SLOTS
+        )
         if FUSE_SCALE_AND_COPY:
             # Match the FP32 store of a separate gradient multiply before AdamW.
             gradient_f32 = libdevice.mul_rn(gradient_f32, gradient_scale)
@@ -345,7 +357,12 @@ def _validate_state(
         )
     if step.dtype not in {torch.int64, torch.float32} or step.numel() != 1:
         raise ValueError("AdamW requires one int64 or FP32 step scalar")
-    if not all(value.numel() == parameter.numel() for value in tensors):
+    logical = (parameter, master_parameter, exp_avg, exp_avg_sq)
+    if not all(value.numel() == parameter.numel() for value in logical) or (
+        gradient.shape != parameter.shape
+        and gradient.numel() != parameter.numel()
+        and not is_row_sparse(gradient, parameter.shape)
+    ):
         raise ValueError("AdamW tensor state must have equal element counts")
     if not all(value.is_contiguous() for value in tensors):
         raise ValueError("AdamW tensor state must be contiguous")
@@ -411,7 +428,14 @@ def _adamw_master_out_raw(
     step_argument = step.item() if host_step else step
     beta1, beta2 = betas
     block = 1024
-    kernel[(triton.cdiv(parameter.numel(), block),)](
+    sparse = is_row_sparse(gradient, parameter.shape)
+    if sparse and gradient[-1, 0].view(torch.int32).item():
+        raise RuntimeError(
+            "row-sparse gradient capacity exhausted; increase sparse_gradient_rows"
+        )
+    launch_addressable(
+        kernel,
+        (triton.cdiv(parameter.numel(), block),),
         parameter,
         master_parameter,
         gradient,
@@ -433,6 +457,8 @@ def _adamw_master_out_raw(
         float(weight_decay),
         float(1.0 - lr * weight_decay),
         int(rounding_salt),
+        SPARSE_WIDTH=parameter.shape[1] if sparse else 0,
+        SPARSE_SLOTS=gradient.shape[0] - 1 if sparse else 0,
         FUSE_SCALE_AND_COPY=fuse_scale_and_copy,
         HOST_STEP=host_step,
         MAXIMIZE=bool(maximize),

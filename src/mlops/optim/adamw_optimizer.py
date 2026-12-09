@@ -28,6 +28,10 @@ class AdamW(torch.optim.Optimizer):
 
     implementation_id = "builtin.adamw.triton"
     supports_flat_parameter_shards = True
+    row_sparse_gradient_operators = (
+        "mlops.fused_adamw_.default",
+        "mlops.adamw_.default",
+    )
     zero_lr_preserves_state = True
 
     def __init__(
