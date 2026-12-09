@@ -6,7 +6,24 @@ import torch
 from torch.nn import functional
 
 
+def _requires_wide_offsets(tensor):
+    # FLA multiplies document-local token and feature indices by strides in INT32.
+    # Its contiguous result can also exceed INT32 for an expanded input view.
+    return (
+        tensor.numel() > 1 << 31
+        or sum(
+            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+        )
+        >= 1 << 31
+    )
+
+
 def fla_causal_conv_forward(x, weight, cumulative, chunk_indices=None):
+    if _requires_wide_offsets(x):
+        from .hybrid_layout import causal_silu_wide_forward
+
+        return causal_silu_wide_forward(x, weight, cumulative, chunk_indices)
+
     from fla.modules.conv.triton.ops import causal_conv1d_fwd
 
     sequence_metadata = None if cumulative.numel() == 0 else cumulative
@@ -27,6 +44,24 @@ def fla_causal_conv_forward(x, weight, cumulative, chunk_indices=None):
 
 
 def fla_causal_conv_backward(grad_output, x, weight, cumulative, chunk_indices=None):
+    # Packed documents can end on a partial 64-token tile. Include the
+    # per-tile weight gradient in the offset check even for compact inputs.
+    tiles = (
+        len(chunk_indices)
+        if cumulative.numel() and chunk_indices is not None
+        else min(x.shape[0], (x.shape[0] + 63) // 64 + max(0, cumulative.numel() - 2))
+    )
+    if (
+        _requires_wide_offsets(x)
+        or _requires_wide_offsets(grad_output)
+        or tiles * weight.numel() > 1 << 31
+    ):
+        from .hybrid_layout import causal_silu_wide_backward
+
+        return causal_silu_wide_backward(
+            grad_output, x, weight, cumulative, chunk_indices
+        )
+
     from fla.modules.conv.triton.ops import causal_conv1d_bwd
 
     grad_x, grad_weight, _bias, _residual, _initial = causal_conv1d_bwd(

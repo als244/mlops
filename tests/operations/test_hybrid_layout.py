@@ -191,3 +191,66 @@ def test_fla_convolution_reads_a_strided_projection_and_gradient(packed, transpo
     )
     for actual, reference in [(out, expected), (dx, ref_dx), (dw, ref_dw)]:
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("layout", ["projection", "transpose"])
+def test_wide_convolution_matches_independent_packed_math(packed, layout):
+    from mlops.kernels.causal_conv import causal_conv_forward
+    from mlops.kernels.hybrid_layout import (
+        causal_silu_wide_backward,
+        causal_silu_wide_forward,
+    )
+
+    torch.manual_seed(4921)
+    lengths = [1, 2, 67, 131] if packed else [201]
+    tokens, channels = sum(lengths), 67
+    if layout == "transpose":
+        x = torch.randn(channels, tokens, dtype=torch.bfloat16, device="cuda").T
+    else:
+        x = torch.randn(tokens, channels * 3, dtype=torch.bfloat16, device="cuda")[
+            :, :channels
+        ]
+    dy = torch.randn(tokens, 2 * channels, device="cuda", dtype=x.dtype)[:, ::2]
+    w = torch.randn(channels, 1, 4, device="cuda") * 0.1
+    cumulative = torch.tensor(
+        [0, *torch.tensor(lengths).cumsum(0).tolist()] if packed else [],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    y = causal_silu_wide_forward(x, w, cumulative, None)
+    dx, dw = causal_silu_wide_backward(dy, x, w, cumulative, None)
+    expected = causal_conv_forward(x, w, lengths)
+    ref_dx, ref_dw = conv_reference(dy, x, w, lengths)
+    assert y.is_contiguous()
+    assert dx.stride() == torch.empty_like(x).stride()
+    torch.testing.assert_close(y, expected, atol=0.004, rtol=0.004)
+    torch.testing.assert_close(dx, ref_dx, atol=0.004, rtol=0.004)
+    torch.testing.assert_close(dw, ref_dw, atol=2e-5, rtol=2e-5)
+
+
+def test_causal_convolution_checks_input_output_and_gradient_element_offsets(
+    monkeypatch,
+):
+    from mlops.kernels import causal_conv, hybrid_layout
+
+    shape = (196608, 8192)
+    x = torch.empty(shape, device="meta")
+    wide = torch.empty_strided(shape, (12288, 1), device="meta")
+    assert causal_conv._requires_wide_offsets(wide)
+    assert not causal_conv._requires_wide_offsets(x)
+    assert not causal_conv._requires_wide_offsets(
+        torch.empty((262144, 8192), device="meta")
+    )
+    assert causal_conv._requires_wide_offsets(
+        torch.empty(1, device="meta").expand(262145, 8192)
+    )
+
+    weight = torch.empty((8192, 1, 4), device="meta")
+    cumulative = torch.empty(0, dtype=torch.int64, device="meta")
+    calls = []
+    monkeypatch.setattr(
+        hybrid_layout, "causal_silu_wide_backward", lambda *args: calls.append(args)
+    )
+    causal_conv.fla_causal_conv_backward(wide, x, weight, cumulative)
+    assert calls == [(wide, x, weight, cumulative, None)]
