@@ -175,85 +175,23 @@ def block_scores(q, pooled, ends, positions, first, block_size, *, out=None):
     return scores
 
 
-@triton.jit
-def _rank_starts(
-    INPUT,
-    ENDS,
-    POS,
-    OUT,
-    first,
-    pools,
-    width,
-    keep,
-    BLOCK: tl.constexpr,
-    COLS: tl.constexpr,
-    TOP: tl.constexpr,
-    SCORES: tl.constexpr,
-    FINAL: tl.constexpr,
-):
-    """Select a tile's best candidates, or publish the final physical starts."""
-    row = tl.program_id(0)
-    tile = tl.program_id(1)
-    col = tile * COLS + tl.arange(0, COLS)
-    offsets = row.to(tl.int64) * width + col
-    minimum: tl.constexpr = -9223372036854775807 - 1
-    if SCORES:
-        score = tl.load(INPUT + offsets, col < width, -float("inf"))
-        bits = score.to(tl.int32, bitcast=True)
-        # Nonnegative scores sort by their bits. Ties prefer the earliest
-        # physical candidate, including when the candidates span two tiles.
-        ranked = (bits.to(tl.int64) << 32) | (pools - 1 - col).to(tl.uint32).to(
-            tl.int64
-        )
-        ranked = tl.where(col < width, ranked, minimum)
-    else:
-        ranked = tl.load(INPUT + offsets, col < width, minimum)
-    if TOP == 1:
-        best = tl.expand_dims(tl.max(ranked, 0), 0)
-    else:
-        best = tl.topk(ranked, TOP)
-    rank = tl.arange(0, TOP)
-    if FINAL:
-        candidate = pools - 1 - (best & 0xFFFFFFFF).to(tl.int32)
-        valid = (best >= 0) & ((best >> 32) < 0x7F800000)
-        end = tl.load(ENDS + candidate, valid, 0)
-        dest = OUT + row.to(tl.int64) * (keep + 1)
-        tl.store(dest + rank, tl.where(valid, end - BLOCK + 1, -1), rank < keep)
-        pos = tl.load(POS + row)
-        tl.store(dest + keep, first + row + 1 - (pos + 1) % BLOCK)
-    else:
-        stride = tl.cdiv(width, COLS) * TOP
-        tl.store(OUT + row.to(tl.int64) * stride + tile * TOP + rank, best)
-
-
 def select_block_starts(q, pooled, ends, positions, block_size, selected):
-    """Reuse bounded score and merge tiles across packed queries and batches."""
+    """Score a bounded batch of queries and write their ordered physical starts."""
     from .compressed_block_ranking import _rank_compressed_blocks
 
     batch, tokens = positions.shape
     pools = pooled.shape[1]
     keep = selected.shape[-1] - 1
-    top = triton.next_power_of_2(keep)
-    batched_rank = keep == 512 and pools >= 8192
-    if batched_rank:
-        # Budget 64 MiB for scores, with at least one complete row per grid.
-        tile = min(tokens, 1024, max(1, (16 << 20) // pools))
-        shortlist = torch.empty((tile, 2 * keep), device=q.device, dtype=torch.int32)
-        samples = 1024
-        probe_rank = max(1, (3 * keep * samples + pools) // (2 * pools))
-    else:
-        tile = min(tokens, max(1, (1 << 20) // pools))
+    tile = min(tokens, 1024, max(1, (16 << 20) // pools))
+    width = min(4096, triton.next_power_of_2(pools))
+    rank_tile = min(2048, triton.next_power_of_2(keep))
+    capacity = 2 * rank_tile
+    samples = 1024
+    probe_rank = max(1, min(samples, (3 * keep * samples + pools) // (2 * pools)))
     scratch = torch.empty((tile, pools), device=q.device, dtype=torch.float32)
-    # A single sort of more than 8192 packed 64-bit keys can exceed SM120's
-    # per-block shared memory. Keep each tile's best TOP, then rank the union.
-    # An element excluded locally cannot be in the global top TOP.
-    intermediates = []
-    width = pools
-    while not batched_rank and width > 8192:
-        width = triton.cdiv(width, 4096) * top
-        intermediates.append(
-            torch.empty((tile, width), device=q.device, dtype=torch.int64)
-        )
+    shortlist = None
+    if pools > width and keep <= rank_tile:
+        shortlist = torch.empty((tile, capacity), device=q.device, dtype=torch.int32)
     if q.stride(-1) != 1:
         q = q.contiguous()
     for b in range(batch):
@@ -271,58 +209,21 @@ def select_block_starts(q, pooled, ends, positions, block_size, selected):
                 block_size,
                 out=ranked,
             )
-            if batched_rank:
-                _rank_compressed_blocks[(rows,)](
-                    ranked,
-                    ends[b],
-                    positions[b, span],
-                    selected[b, span],
-                    shortlist,
-                    first,
-                    pools,
-                    block_size,
-                    keep,
-                    4096,
-                    samples,
-                    probe_rank,
-                    2 * keep,
-                    num_warps=8,
-                )
-                continue
-            for i, intermediate in enumerate(intermediates):
-                width = ranked.shape[1]
-                _rank_starts[(rows, triton.cdiv(width, 4096))](
-                    ranked,
-                    ends[b],
-                    positions[b, span],
-                    intermediate,
-                    first,
-                    pools,
-                    width,
-                    keep,
-                    block_size,
-                    4096,
-                    top,
-                    i == 0,
-                    False,
-                    num_warps=8,
-                )
-                ranked = intermediate[:rows]
-            width = ranked.shape[1]
-            _rank_starts[(rows, 1)](
+            _rank_compressed_blocks[(rows * triton.cdiv(keep, rank_tile),)](
                 ranked,
                 ends[b],
                 positions[b, span],
                 selected[b, span],
+                shortlist,
                 first,
                 pools,
-                width,
-                keep,
                 block_size,
-                triton.next_power_of_2(width),
-                top,
-                not intermediates,
-                True,
+                keep,
+                width,
+                samples,
+                probe_rank,
+                capacity,
+                rank_tile,
                 num_warps=8 if width >= 4096 else 4,
             )
     return selected

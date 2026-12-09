@@ -172,8 +172,55 @@ def test_batched_block_ranking_proves_or_refines_its_shortlist():
         samples,
         probe_rank,
         2 * keep,
+        keep,
         num_warps=8,
     )
     torch.testing.assert_close(
         actual.cpu(), torch.cat((expected, tail[:, None]), 1).int()
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("pools", "keep"),
+    [
+        (1, 1),
+        (33, 17),
+        (4099, 1),
+        (4099, 173),
+        (8193, 1001),
+        (8193, 2049),
+        (9991, 6003),
+        (4096, 4096),
+    ],
+)
+def test_selection_orders_every_requested_rank(pools, keep, monkeypatch):
+    from mlops.kernels import selected_attention
+
+    # Distinct physical ends expose incorrect ordering, even at a boundary
+    # between output rank tiles. Inject scores to cover the complete row.
+    generator = torch.Generator().manual_seed(503)
+    scores = torch.randint(0, 11, (7, pools), generator=generator).float()
+    scores[0] = 0
+    scores[1, 2::3] = -torch.inf
+    scores[2] = -torch.inf
+    scores[3, ::3] = torch.inf
+    scores[4] = torch.arange(pools)
+    scores[5] = scores[4].flip(0)
+    gpu_scores = scores.cuda()
+
+    def inject_scores(q, pooled, ends, positions, first, block_size, *, out):
+        return out.copy_(gpu_scores[first : first + len(out)])
+
+    monkeypatch.setattr(selected_attention, "block_scores", inject_scores)
+    ends = torch.randperm(pools, generator=generator).int()
+    positions = torch.tensor([[0, 1, 2, 3, 0, 1, 2]], device="cuda")
+    q = torch.zeros((1, 7, 1, 16), device="cuda")
+    pooled = torch.zeros((1, pools, 16), device="cuda")
+    result = select_compressed_blocks(q, pooled, ends[None].cuda(), positions, 1, keep)
+    order = torch.argsort(scores, dim=1, descending=True, stable=True)[:, :keep]
+    expected = ends[order].masked_fill(~scores.gather(1, order).isfinite(), -1)
+    torch.testing.assert_close(result[0, :, :-1].cpu(), expected)
+    torch.testing.assert_close(
+        result[0, :, -1].cpu(), torch.arange(1, 8, dtype=torch.int32)
     )

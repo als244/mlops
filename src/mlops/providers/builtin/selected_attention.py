@@ -162,7 +162,7 @@ def _select(q, pooled, ends, positions, block_size, budget, *, fused):
     pooled = pooled.contiguous()
     ends = ends.contiguous()
     positions = positions.contiguous()
-    if fused and pools and (pools <= 8192 or keep <= 2048):
+    if fused and pools:
         from ...kernels.selected_attention import select_block_starts
 
         return select_block_starts(q, pooled, ends, positions, block_size, selected)
@@ -176,26 +176,14 @@ def _select(q, pooled, ends, positions, block_size, budget, *, fused):
             pos = positions[b, span]
             idx = token[span]
             if keep:
-                if fused:
-                    from ...kernels.selected_attention import block_scores
-
-                    scores = block_scores(
-                        q[b, span].contiguous(),
-                        pooled[b],
-                        ends[b],
-                        pos,
-                        first,
-                        block_size,
-                    )
-                else:
-                    dots = torch.einsum(
-                        "thd,gd->thg", q[b, span].float(), pooled[b].float()
-                    )
-                    scores = dots.relu().sum(1)
-                    valid = (ends[b] >= (idx - pos + block_size - 1)[:, None]) & (
-                        ends[b] <= idx[:, None]
-                    )
-                    scores = scores.masked_fill(~valid, -torch.inf)
+                dots = torch.einsum(
+                    "thd,gd->thg", q[b, span].float(), pooled[b].float()
+                )
+                scores = dots.relu().sum(1)
+                valid = (ends[b] >= (idx - pos + block_size - 1)[:, None]) & (
+                    ends[b] <= idx[:, None]
+                )
+                scores = scores.masked_fill(~valid, -torch.inf)
                 # Nonnegative scores have monotonically increasing float bits.
                 # The low bits resolve equal scores in physical-group order.
                 ranked = (scores.contiguous().view(torch.int32).long() << 32) | tie
