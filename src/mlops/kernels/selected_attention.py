@@ -177,53 +177,81 @@ def block_scores(q, pooled, ends, positions, first, block_size, *, out=None):
 
 @triton.jit
 def _rank_starts(
-    SCORES,
+    INPUT,
     ENDS,
     POS,
     OUT,
     first,
     pools,
+    width,
     keep,
     BLOCK: tl.constexpr,
     COLS: tl.constexpr,
     TOP: tl.constexpr,
+    SCORES: tl.constexpr,
+    FINAL: tl.constexpr,
 ):
-    """Rank one score row in registers and write physical starts and the tail."""
+    """Select a tile's best candidates, or publish the final physical starts."""
     row = tl.program_id(0)
-    col = tl.arange(0, COLS)
-    score = tl.load(SCORES + row.to(tl.int64) * pools + col, col < pools, -float("inf"))
-    # Scores are nonnegative. Equal ones prefer the earliest candidate.
-    bits = score.to(tl.int32, bitcast=True)
-    ranked = (bits.to(tl.int64) << 32) | (pools - 1 - col).to(tl.uint32).to(tl.int64)
-    ranked = tl.where(col < pools, ranked, -9223372036854775807 - 1)
+    tile = tl.program_id(1)
+    col = tile * COLS + tl.arange(0, COLS)
+    offsets = row.to(tl.int64) * width + col
+    minimum: tl.constexpr = -9223372036854775807 - 1
+    if SCORES:
+        score = tl.load(INPUT + offsets, col < width, -float("inf"))
+        bits = score.to(tl.int32, bitcast=True)
+        # Nonnegative scores sort by their bits. Ties prefer the earliest
+        # physical candidate, including when the candidates span two tiles.
+        ranked = (bits.to(tl.int64) << 32) | (pools - 1 - col).to(tl.uint32).to(
+            tl.int64
+        )
+        ranked = tl.where(col < width, ranked, minimum)
+    else:
+        ranked = tl.load(INPUT + offsets, col < width, minimum)
     if TOP == 1:
         best = tl.expand_dims(tl.max(ranked, 0), 0)
     else:
         best = tl.topk(ranked, TOP)
-    candidate = pools - 1 - (best & 0xFFFFFFFF).to(tl.int32)
-    valid = (best >= 0) & ((best >> 32) < 0x7F800000)
-    end = tl.load(ENDS + candidate, valid, 0)
-    dest = OUT + row.to(tl.int64) * (keep + 1)
     rank = tl.arange(0, TOP)
-    tl.store(dest + rank, tl.where(valid, end - BLOCK + 1, -1), rank < keep)
-    pos = tl.load(POS + row)
-    tl.store(dest + keep, first + row + 1 - (pos + 1) % BLOCK)
+    if FINAL:
+        candidate = pools - 1 - (best & 0xFFFFFFFF).to(tl.int32)
+        valid = (best >= 0) & ((best >> 32) < 0x7F800000)
+        end = tl.load(ENDS + candidate, valid, 0)
+        dest = OUT + row.to(tl.int64) * (keep + 1)
+        tl.store(dest + rank, tl.where(valid, end - BLOCK + 1, -1), rank < keep)
+        pos = tl.load(POS + row)
+        tl.store(dest + keep, first + row + 1 - (pos + 1) % BLOCK)
+    else:
+        stride = tl.cdiv(width, COLS) * TOP
+        tl.store(OUT + row.to(tl.int64) * stride + tile * TOP + rank, best)
 
 
 def select_block_starts(q, pooled, ends, positions, block_size, selected):
-    """Reuse one bounded FP32 score tile for all packed queries and batches."""
+    """Reuse bounded score and merge tiles across packed queries and batches."""
     batch, tokens = positions.shape
     pools = pooled.shape[1]
     keep = selected.shape[-1] - 1
+    top = triton.next_power_of_2(keep)
     tile = min(tokens, max(1, (1 << 20) // pools))
     scratch = torch.empty((tile, pools), device=q.device, dtype=torch.float32)
+    # A single sort of more than 8192 packed 64-bit keys can exceed SM120's
+    # per-block shared memory. Keep each tile's best TOP, then rank the union.
+    # An element excluded locally cannot be in the global top TOP.
+    intermediates = []
+    width = pools
+    while width > 8192:
+        width = triton.cdiv(width, 4096) * top
+        intermediates.append(
+            torch.empty((tile, width), device=q.device, dtype=torch.int64)
+        )
     if q.stride(-1) != 1:
         q = q.contiguous()
     for b in range(batch):
         for first in range(0, tokens, tile):
             stop = min(first + tile, tokens)
             span = slice(first, stop)
-            scores = scratch[: stop - first]
+            rows = stop - first
+            ranked = scratch[:rows]
             block_scores(
                 q[b, span],
                 pooled[b],
@@ -231,20 +259,43 @@ def select_block_starts(q, pooled, ends, positions, block_size, selected):
                 positions[b, span],
                 first,
                 block_size,
-                out=scores,
+                out=ranked,
             )
-            _rank_starts[(stop - first,)](
-                scores,
+            for i, intermediate in enumerate(intermediates):
+                width = ranked.shape[1]
+                _rank_starts[(rows, triton.cdiv(width, 4096))](
+                    ranked,
+                    ends[b],
+                    positions[b, span],
+                    intermediate,
+                    first,
+                    pools,
+                    width,
+                    keep,
+                    block_size,
+                    4096,
+                    top,
+                    i == 0,
+                    False,
+                    num_warps=8,
+                )
+                ranked = intermediate[:rows]
+            width = ranked.shape[1]
+            _rank_starts[(rows, 1)](
+                ranked,
                 ends[b],
                 positions[b, span],
                 selected[b, span],
                 first,
                 pools,
+                width,
                 keep,
                 block_size,
-                triton.next_power_of_2(pools),
-                triton.next_power_of_2(keep),
-                num_warps=8 if pools >= 4096 else 4,
+                triton.next_power_of_2(width),
+                top,
+                not intermediates,
+                True,
+                num_warps=8 if width >= 4096 else 4,
             )
     return selected
 

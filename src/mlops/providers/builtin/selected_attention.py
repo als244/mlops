@@ -162,7 +162,7 @@ def _select(q, pooled, ends, positions, block_size, budget, *, fused):
     pooled = pooled.contiguous()
     ends = ends.contiguous()
     positions = positions.contiguous()
-    if fused and 0 < pools <= 16384:
+    if fused and pools and (pools <= 8192 or keep <= 2048):
         from ...kernels.selected_attention import select_block_starts
 
         return select_block_starts(q, pooled, ends, positions, block_size, selected)

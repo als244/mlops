@@ -103,3 +103,23 @@ def test_device_ranking_matches_earliest_ties_across_padded_tiles(budget):
         q.cuda(), keys.cuda(), ends.cuda(), pos.cuda(), 4, budget
     )
     torch.testing.assert_close(device.cpu(), reference)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("pools", "budget"), ((16384, 2048), (32769, 2048), (65536, 2048), (65536, 8192))
+)
+def test_long_indexer_merges_rank_tiles_with_stable_global_ties(pools, budget):
+    torch.manual_seed(370)
+    # Interleave eligible ends across every rank tile. Zero queries tie all
+    # eligible groups, while the other rows select by score across tiles.
+    pos = torch.arange(19, dtype=torch.int32)[None, :]
+    ends = (torch.arange(pools, dtype=torch.int32) % 4 * 4 + 3)[None, :]
+    keys = torch.randint(-5, 6, (1, pools, 16)).float()
+    q = torch.randint(-3, 4, (1, 19, 2, 16)).float()
+    q[:, ::3] = 0
+    expected = select_compressed_blocks(q, keys, ends, pos, 4, budget)
+    actual = select_compressed_blocks(
+        q.cuda(), keys.cuda(), ends.cuda(), pos.cuda(), 4, budget
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
