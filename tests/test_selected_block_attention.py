@@ -123,3 +123,49 @@ def test_long_indexer_merges_rank_tiles_with_stable_global_ties(pools, budget):
         q.cuda(), keys.cuda(), ends.cuda(), pos.cuda(), 4, budget
     )
     torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_batched_block_ranking_proves_or_refines_its_shortlist():
+    from mlops.kernels.compressed_block_ranking import _rank_compressed_blocks
+
+    pools, keep, samples = 16385, 512, 1024
+    probe = (torch.arange(samples) * pools + pools // 2) // samples
+    probe_rank = (3 * keep * samples + pools) // (2 * pools)
+    scores = torch.zeros(7, pools)
+    scores[0] = torch.rand(pools, generator=torch.Generator().manual_seed(27))
+    scores[1, probe] = 1
+    # Too few entries above the sampled threshold, then too many to store.
+    scores[1, probe[:probe_rank]] = 2
+    scores[2] = 1
+    scores[2, probe] = 0
+    scores[3, ::3] = 1
+    scores[4, 200:] = -torch.inf
+    scores[5] = -torch.inf
+    scores[6, 7::13] = torch.inf
+    ends = torch.arange(3, 4 * pools, 4, dtype=torch.int64)
+    positions = torch.tensor([17, 13, 4, 2, 0, 29, 7], dtype=torch.int64)
+    order = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :keep]
+    expected = (ends[order] - 3).masked_fill(~scores.gather(1, order).isfinite(), -1)
+    tail = 197 + torch.arange(len(scores)) + 1 - (positions + 1) % 4
+    actual = torch.empty((len(scores), keep + 1), device="cuda", dtype=torch.int32)
+    scratch = torch.empty((len(scores), 2 * keep), device="cuda", dtype=torch.int32)
+    _rank_compressed_blocks[(len(scores),)](
+        scores.cuda(),
+        ends.cuda(),
+        positions.cuda(),
+        actual,
+        scratch,
+        197,
+        pools,
+        4,
+        keep,
+        4096,
+        samples,
+        probe_rank,
+        2 * keep,
+        num_warps=8,
+    )
+    torch.testing.assert_close(
+        actual.cpu(), torch.cat((expected, tail[:, None]), 1).int()
+    )

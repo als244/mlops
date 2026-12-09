@@ -58,12 +58,19 @@ complete blocks within each packed sequence. Equal scores prefer the earlier
 physical block. Each query gets an int32 start per selected block and one
 more for its causal tail.
 
-For Qwen4's 512-block selection, the CUDA scorer reuses an FP32 score buffer
-across query tiles, targeting 1,048,576 scores per tile. Up to 8,192 pooled
-keys fit in one ranking pass. For larger pools the kernel ranks groups of
-4,096 keys, keeps each group's best candidates and merges them until the
-final ranking fits. This hierarchical path supports selections of up to
-2,048 blocks.
+For 512 selected blocks and 8,192 to 32,768 pooled keys, the SM90 and SM120
+path batches up to 1,024 queries per score grid. A second grid returns the
+ordered selection and the tail. Each query probes evenly spaced scores for
+a cutoff, then checks every candidate against it. If the resulting list
+contains all winners and fits the 1,024 available slots, the kernel sorts
+that list. Otherwise it finds the exact cutoff by counting successive bytes
+of the FP32 score keys. Both paths resolve ties by physical column. The
+two grids reuse up to 64 MiB of FP32 scores and 4 MiB of int32 candidate IDs.
+
+The general CUDA path reuses a score tile of up to 1,048,576 entries for
+these sequence lengths. It ranks up to 8,192 pooled keys directly. Wider
+rows are reduced in groups of 4,096 and the group winners are merged.
+The hierarchical path supports selections of up to 2,048 blocks.
 
 `selected_block_attention` reads the grouped keys and values at these starts.
 In Nsight, `mlops_selected_block_gqa_forward` computes online softmax with

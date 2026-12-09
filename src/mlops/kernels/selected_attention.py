@@ -228,18 +228,33 @@ def _rank_starts(
 
 def select_block_starts(q, pooled, ends, positions, block_size, selected):
     """Reuse bounded score and merge tiles across packed queries and batches."""
+    from .compressed_block_ranking import _rank_compressed_blocks
+
     batch, tokens = positions.shape
     pools = pooled.shape[1]
     keep = selected.shape[-1] - 1
     top = triton.next_power_of_2(keep)
-    tile = min(tokens, max(1, (1 << 20) // pools))
+    batched_rank = (
+        keep == 512
+        and 8192 <= pools <= 32768
+        and torch.cuda.get_device_capability(q.device) in ((9, 0), (12, 0))
+    )
+    if batched_rank:
+        # At most 64 MiB of scores and 4 MiB of candidate IDs. The score
+        # and rank grids each handle up to 1,024 independent queries at once.
+        tile = min(tokens, 1024, (16 << 20) // pools)
+        shortlist = torch.empty((tile, 2 * keep), device=q.device, dtype=torch.int32)
+        samples = 1024
+        probe_rank = max(1, (3 * keep * samples + pools) // (2 * pools))
+    else:
+        tile = min(tokens, max(1, (1 << 20) // pools))
     scratch = torch.empty((tile, pools), device=q.device, dtype=torch.float32)
     # A single sort of more than 8192 packed 64-bit keys can exceed SM120's
     # per-block shared memory. Keep each tile's best TOP, then rank the union.
     # An element excluded locally cannot be in the global top TOP.
     intermediates = []
     width = pools
-    while width > 8192:
+    while not batched_rank and width > 8192:
         width = triton.cdiv(width, 4096) * top
         intermediates.append(
             torch.empty((tile, width), device=q.device, dtype=torch.int64)
@@ -261,6 +276,24 @@ def select_block_starts(q, pooled, ends, positions, block_size, selected):
                 block_size,
                 out=ranked,
             )
+            if batched_rank:
+                _rank_compressed_blocks[(rows,)](
+                    ranked,
+                    ends[b],
+                    positions[b, span],
+                    selected[b, span],
+                    shortlist,
+                    first,
+                    pools,
+                    block_size,
+                    keep,
+                    4096,
+                    samples,
+                    probe_rank,
+                    2 * keep,
+                    num_warps=8,
+                )
+                continue
             for i, intermediate in enumerate(intermediates):
                 width = ranked.shape[1]
                 _rank_starts[(rows, triton.cdiv(width, 4096))](
