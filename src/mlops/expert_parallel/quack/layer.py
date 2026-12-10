@@ -1,4 +1,4 @@
-"""Public QuackMoE: SonicMoE routing, MoonEP transport and fused QuACK expert math."""
+"""Public QuackMoE: shared MLOps routing, MoonEP transport and fused QuACK expert math."""
 
 from __future__ import annotations
 

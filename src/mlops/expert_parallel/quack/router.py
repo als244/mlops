@@ -1,43 +1,26 @@
-"""SonicMoE token-choice router and metadata, independent of expert precision.
-
-Token rounding is deliberately absent. The upstream local gather permutations
-are not a distributed MoonEP plan: MoonEP owns placement and replica expansion.
-We pass SonicMoE's expert frequency directly to MoonEP, avoiding another caller
-histogram. The full upstream metadata pipeline is retained for initial comparison.
-"""
+"""Use the shared full-precision MoE router and count the routes MoonEP consumes."""
 
 import torch
 from torch import Tensor
 
-from ...quack_runtime.autotune import router_kernels
+from ...kernels import moe_router
+
+
+def _mode(normalize):
+    return "topk_then_softmax" if normalize else "softmax_then_topk"
 
 
 @torch.library.custom_op("mlops_ep_quack_router::forward", mutates_args=())
 def route_op(logits: Tensor, k: int, normalize: bool) -> tuple[Tensor, Tensor, Tensor]:
-    _topk_softmax_fwd, _, TC_topk_router_metadata_triton = router_kernels()
-
-    rows, experts = logits.shape
-    scores = torch.empty((rows, k), device=logits.device, dtype=torch.float32)
-    ids = torch.empty((rows, k), device=logits.device, dtype=torch.int32)
     with torch.cuda.nvtx.range("moon_quack/routing/topk_softmax"):
-        _topk_softmax_fwd(
+        scores, ids = moe_router.route(
             logits,
-            scores,
-            ids,
-            experts,
             k,
-            is_softmax_over_topk=normalize,
-            norm_topk_probs=False,
+            _mode(normalize),
+            weight_precision="float32",
         )
-    frequency = torch.empty(experts, device=logits.device, dtype=torch.int32)
-    offsets = torch.empty(experts + 1, device=logits.device, dtype=torch.int32)
-    gather = torch.empty(rows * k, device=logits.device, dtype=torch.int32)
-    scatter = torch.empty_like(gather)
-    reverse = torch.empty_like(gather)
-    with torch.cuda.nvtx.range("moon_quack/routing/metadata"):
-        TC_topk_router_metadata_triton(
-            ids, experts, frequency, offsets, gather, scatter, reverse
-        )
+    with torch.cuda.nvtx.range("moon_quack/routing/frequency"):
+        frequency = moe_router.expert_frequency(ids, logits.shape[1])
     return scores, ids, frequency
 
 
@@ -54,23 +37,10 @@ def route_fake(logits, k, normalize):
 def route_backward(
     logits: Tensor, scores: Tensor, ids: Tensor, dp: Tensor, normalize: bool
 ) -> Tensor:
-    _, _topk_softmax_bwd, _ = router_kernels()
-
     with torch.cuda.nvtx.range("moon_quack/routing/backward"):
-        out = torch.zeros_like(logits)
-        _topk_softmax_bwd(
-            logits,
-            out,
-            None,
-            dp.contiguous(),
-            scores,
-            ids,
-            logits.shape[1],
-            ids.shape[1],
-            is_softmax_over_topk=normalize,
-            norm_topk_probs=False,
+        return moe_router.route_backward(dp, scores, ids, logits, _mode(normalize)).to(
+            logits.dtype
         )
-    return out
 
 
 @route_backward.register_fake

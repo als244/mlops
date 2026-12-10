@@ -6,7 +6,7 @@ loop. These modules have no planning, spilling or trainer dependency.
 
 | Module | Expert computation | Trainable state |
 | --- | --- | --- |
-| `QuackMoE` | Quack GEMMs; SonicMoE routing; MoonEP transport | Router, routed experts and optional shared expert |
+| `QuackMoE` | Quack GEMMs, MLOps routing and MoonEP transport | Router, routed experts and optional shared expert |
 | `QuackMoELoRA` | Same Quack computation with per-expert low-rank factors | LoRA factors only |
 | `TEMoE` | Transformer Engine grouped GEMMs; MoonEP transport | Router, routed experts and optional shared expert |
 | `TEMoELoRA` | Same Transformer Engine computation with low-rank factors | LoRA factors only |
@@ -248,6 +248,11 @@ Export keeps a packed BF16 router as a parameter; its payload is exposed only
 during dispatch/lowering, preserving FP32 gradients without an FP32 weight copy.
 Its backward uses `mlops_router::gradients` with the same GEMM math, keeping
 FP32-output `addmm` outside Inductor's unsupported dtype-overload lowering.
+Local and EP MoE use the same FP32 top-k selection and score gradient. The
+router keeps each full logit during selection, resolves exact ties by ascending
+expert ID, and computes probabilities in FP32. EP counts the selected IDs by
+expert for MoonEP placement.
+
 Only requested gradients are computed.
 There is no layer-owned master-parameter or optimizer-state dtype.
 Quack's expert GEMM and cross-rank reduction scratch is FP32 even when returned

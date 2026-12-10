@@ -135,14 +135,3 @@ def sonicmoe_functional():
             gemm_tuned.configs,
         ) = saved
     return functional
-
-
-@lru_cache(maxsize=1)
-def router_kernels():
-    """SonicMoE's router forward, backward and routing-metadata kernels."""
-    functional = sonicmoe_functional()
-    return (
-        functional.forward._topk_softmax_fwd,
-        functional.backward._topk_softmax_bwd,
-        functional.triton_kernels.TC_topk_router_metadata_triton,
-    )

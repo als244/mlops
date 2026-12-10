@@ -103,133 +103,152 @@ def _next_override(logits, top_k):
 if triton is not None:
 
     @triton.jit
-    def _topk_kernel(
-        logits_ptr,
-        weights_ptr,
-        ids_ptr,
-        tokens,
-        E: tl.constexpr,
-        K: tl.constexpr,
-        BLOCK_E: tl.constexpr,
-        BLOCK_T: tl.constexpr,
-        MODE: tl.constexpr,
+    def _expert_histogram(
+        IDS,
+        COUNTS,
+        routes,
+        EXPERTS: tl.constexpr,
+        BINS: tl.constexpr,
+        BLOCK: tl.constexpr,
     ):
-        token = (tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)).to(
-            tl.int64
+        tile = tl.program_id(0)
+        index = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        valid = index < routes
+        ids = tl.load(IDS + index, valid, other=0)
+        counts = tl.histogram(ids, BINS, mask=valid)
+        expert = tl.arange(0, BINS)
+        tl.store(
+            COUNTS + tile.to(tl.int64) * EXPERTS + expert, counts, expert < EXPERTS
         )
-        token_mask = token < tokens
-        expert = tl.arange(0, BLOCK_E).to(tl.int64)
-        expert_mask = expert < E
-        logits = tl.load(
-            logits_ptr + token[:, None] * E + expert[None, :],
-            mask=token_mask[:, None] & expert_mask[None, :],
-            other=-float("inf"),
-        ).to(tl.float32)
-        if MODE == 1:
-            maximum = tl.max(logits, axis=1)
-            exponentials = tl.exp(logits - maximum[:, None])
-            exponentials = tl.where(expert_mask[None, :], exponentials, 0.0)
-            remaining = exponentials / tl.sum(exponentials, axis=1)[:, None]
-        else:
-            remaining = logits
-        chosen = tl.zeros((BLOCK_T, BLOCK_E), dtype=tl.int1)
-        for index in range(K):
-            maximum = tl.max(remaining, axis=1)
-            is_maximum = (remaining == maximum[:, None]) & expert_mask[None, :]
-            candidate = tl.where(is_maximum, expert[None, :], BLOCK_E)
-            expert_id = tl.minimum(tl.min(candidate, axis=1), E - 1)
-            tl.store(
-                ids_ptr + token * K + index,
-                expert_id.to(tl.int32),
-                mask=token_mask,
-            )
-            if MODE == 1:
-                tl.store(
-                    weights_ptr + token * K + index,
-                    maximum.to(weights_ptr.dtype.element_ty),
-                    mask=token_mask,
-                )
-            selected = expert[None, :] == expert_id[:, None]
-            chosen |= selected
-            remaining = tl.where(selected, -float("inf"), remaining)
-        if MODE == 0:
-            selected_logits = tl.where(chosen, logits, -float("inf"))
-            maximum = tl.max(selected_logits, axis=1)
-            exponentials = tl.exp(selected_logits - maximum[:, None])
-            exponentials = tl.where(chosen, exponentials, 0.0)
-            probabilities = exponentials / tl.sum(exponentials, axis=1)[:, None]
-            for index in range(K):
-                expert_id = tl.load(
-                    ids_ptr + token * K + index, mask=token_mask, other=0
-                ).to(tl.int64)
-                hit = expert[None, :] == expert_id[:, None]
-                probability = tl.sum(tl.where(hit, probabilities, 0.0), axis=1)
-                tl.store(
-                    weights_ptr + token * K + index,
-                    probability.to(weights_ptr.dtype.element_ty),
-                    mask=token_mask,
-                )
 
     @triton.jit
-    def _backward_kernel(
-        grad_weights_ptr,
-        weights_ptr,
-        ids_ptr,
-        logits_ptr,
-        grad_logits_ptr,
+    def _topk_kernel(
+        LOGITS,
+        WEIGHTS,
+        IDS,
         tokens,
         E: tl.constexpr,
         K: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
         MODE: tl.constexpr,
     ):
-        token = tl.program_id(0).to(tl.int64)
-        k_offset = tl.arange(0, BLOCK_K)
-        k_mask = k_offset < K
-        expert = tl.arange(0, BLOCK_E).to(tl.int64)
-        expert_mask = expert < E
-        grad = tl.load(
-            grad_weights_ptr + token * K + k_offset,
-            mask=k_mask,
-            other=0.0,
+        token = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+        expert = tl.arange(0, BLOCK_E)
+        slot = tl.arange(0, BLOCK_K)
+        valid = (token[:, None] < tokens) & (expert[None, :] < E)
+        logits = tl.load(
+            LOGITS + token[:, None] * E + expert[None, :], valid, other=-float("inf")
         ).to(tl.float32)
-        ids = tl.load(ids_ptr + token * K + k_offset, mask=k_mask, other=0).to(tl.int64)
-        selected = k_mask[:, None] & (expert[None, :] == ids[:, None])
-        if MODE == 0:
-            probability = tl.load(
-                weights_ptr + token * K + k_offset,
-                mask=k_mask,
-                other=0.0,
-            ).to(tl.float32)
-            selected_grad = probability * (grad - tl.sum(grad * probability))
-            full_grad = tl.sum(tl.where(selected, selected_grad[:, None], 0.0), axis=0)
+        if MODE == 1:
+            exp = tl.exp(logits - tl.max(logits, 1)[:, None])
+            values = exp / tl.sum(exp, 1)[:, None]
         else:
-            logits = tl.load(
-                logits_ptr + token * E + expert,
-                mask=expert_mask,
-                other=-float("inf"),
-            ).to(tl.float32)
-            maximum = tl.max(logits)
-            exponentials = tl.where(expert_mask, tl.exp(logits - maximum), 0.0)
-            full_probability = exponentials / tl.sum(exponentials)
-            selected_probability = tl.sum(
-                tl.where(selected, full_probability[None, :], 0.0), axis=1
-            )
-            dot = tl.sum(grad * selected_probability)
-            full_grad = -full_probability * dot + tl.sum(
-                tl.where(
-                    selected,
-                    (grad * selected_probability)[:, None],
-                    0.0,
-                ),
-                axis=0,
-            )
-        tl.store(
-            grad_logits_ptr + token * E + expert,
-            full_grad,
-            mask=expert_mask,
+            values = logits
+
+        # A reversible FP32 ordering enables a warp integer max. Keep the ID
+        # separate so adjacent FP32 values remain distinct. Both signed zeros
+        # compare equal and the lower expert ID wins an exact tie.
+        bits = values.to(tl.uint32, bitcast=True)
+        bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits).to(tl.uint32)
+        keys = bits ^ tl.where((bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000).to(
+            tl.uint32
         )
+        remaining = tl.where(expert[None, :] < E, keys, 0).to(tl.uint32)
+        ids = tl.full((BLOCK_T, BLOCK_K), 0, tl.int32)
+        selected = tl.full((BLOCK_T, BLOCK_K), 0, tl.float32)
+        for k in tl.range(K, loop_unroll_factor=K if K <= 16 else 1):
+            best = tl.max(remaining, 1)
+            idx = tl.min(
+                tl.where(remaining == best[:, None], expert[None, :], BLOCK_E), 1
+            )
+            value_bits = best ^ tl.where(
+                (best & 0x80000000) != 0, 0x80000000, 0xFFFFFFFF
+            ).to(tl.uint32)
+            selected = tl.where(
+                slot[None, :] == k,
+                value_bits.to(tl.float32, bitcast=True)[:, None],
+                selected,
+            )
+            ids = tl.where(slot[None, :] == k, idx[:, None], ids)
+            remaining = tl.where(expert[None, :] == idx[:, None], 0, remaining).to(
+                tl.uint32
+            )
+
+        if MODE == 0:
+            selected = tl.where(slot[None, :] < K, selected, -float("inf"))
+            exp = tl.exp(selected - tl.max(selected, 1)[:, None])
+            selected = exp / tl.sum(exp, 1)[:, None]
+        offset = token[:, None] * K + slot[None, :]
+        active = (token[:, None] < tokens) & (slot[None, :] < K)
+        tl.store(WEIGHTS + offset, selected, active)
+        tl.store(IDS + offset, ids, active)
+
+    @triton.jit
+    def _backward_kernel(
+        DP,
+        SCORES,
+        IDS,
+        LOGITS,
+        OUT,
+        tokens,
+        E: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_E: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        MODE: tl.constexpr,
+    ):
+        token = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+        slot = tl.arange(0, BLOCK_K)
+        expert = tl.arange(0, BLOCK_E)
+        route_offset = token[:, None] * K + slot[None, :]
+        active = (token[:, None] < tokens) & (slot[None, :] < K)
+        valid = (token[:, None] < tokens) & (expert[None, :] < E)
+        address = token[:, None] * E + expert[None, :]
+        grad = tl.load(DP + route_offset, active, other=0.0).to(tl.float32)
+        ids = tl.load(IDS + route_offset, active, other=0)
+        if MODE == 0:
+            picked = tl.load(SCORES + route_offset, active, other=0.0).to(tl.float32)
+            dense = tl.full((BLOCK_T, BLOCK_E), 0, tl.float32)
+        else:
+            logits = tl.load(LOGITS + address, valid, other=-float("inf")).to(
+                tl.float32
+            )
+            exp = tl.exp(logits - tl.max(logits, 1)[:, None])
+            probabilities = exp / tl.sum(exp, 1)[:, None]
+            picked = tl.gather(probabilities, ids, axis=1)
+        dot = tl.sum(picked * grad, 1)
+        if MODE == 1:
+            dense = -probabilities * dot[:, None]
+        # Each CTA owns every expert column of its token rows. Finish the
+        # dense write before replacing the distinct selected columns.
+        tl.store(OUT + address, dense, valid)
+        tl.debug_barrier()
+        tl.store(OUT + token[:, None] * E + ids, picked * (grad - dot[:, None]), active)
+
+
+def expert_frequency(ids, experts):
+    """Count routed assignments per expert without materializing permutations."""
+    if triton is None or not ids.is_cuda:
+        return torch.bincount(ids.long().reshape(-1), minlength=experts).to(torch.int32)
+    # Only the counts cross the operator boundary. Local gather/scatter
+    # permutations would duplicate the distributed placement plan.
+    block = 2048
+    tiles = triton.cdiv(ids.numel(), block)
+    if not tiles:
+        return ids.new_zeros(experts)
+    parts = ids.new_empty((tiles, experts))
+    _expert_histogram[(tiles,)](
+        ids,
+        parts,
+        ids.numel(),
+        experts,
+        triton.next_power_of_2(experts),
+        block,
+    )
+    return parts[0] if tiles == 1 else parts.sum(0, dtype=torch.int32)
 
 
 def route(
@@ -305,7 +324,9 @@ def route(
                     tokens, int(n_group), dtype=torch.bool, device=logits.device
                 )
                 group_mask.scatter_(1, group_ids[:, : int(topk_group)], True)
-                expert_mask = group_mask.repeat_interleave(experts // int(n_group), dim=1)
+                expert_mask = group_mask.repeat_interleave(
+                    experts // int(n_group), dim=1
+                )
                 masked = selection.masked_fill(~expert_mask, float("-inf"))
             _, selected_ids = torch.sort(masked, dim=-1, descending=True, stable=True)
             selected_ids = selected_ids[:, : int(top_k)]
@@ -317,6 +338,8 @@ def route(
     if mode not in _MODE:
         raise ValueError(f"unsupported routing mode {mode!r}")
     if triton is not None and logits.is_cuda and logits.is_contiguous():
+        if not tokens or not top_k:
+            return weights, ids
         block_tokens = 8
         _topk_kernel[(triton.cdiv(tokens, block_tokens),)](
             logits,
@@ -325,6 +348,7 @@ def route(
             tokens,
             E=experts,
             K=int(top_k),
+            BLOCK_K=triton.next_power_of_2(top_k),
             BLOCK_E=triton.next_power_of_2(experts),
             BLOCK_T=block_tokens,
             MODE=_MODE[mode],
@@ -420,7 +444,10 @@ def route_backward(grad_weights, weights, ids, logits, mode):
         grad_logits.scatter_(1, selected, selected_grad)
         return grad_logits
     if triton is not None and logits.is_cuda and logits.is_contiguous():
-        _backward_kernel[(logits.shape[0],)](
+        if not logits.shape[0]:
+            return grad_logits
+        block_tokens = 8
+        _backward_kernel[(triton.cdiv(logits.shape[0], block_tokens),)](
             grad_weights,
             weights,
             ids,
@@ -431,6 +458,7 @@ def route_backward(grad_weights, weights, ids, logits, mode):
             K=ids.shape[1],
             BLOCK_E=triton.next_power_of_2(logits.shape[1]),
             BLOCK_K=triton.next_power_of_2(ids.shape[1]),
+            BLOCK_T=block_tokens,
             MODE=_MODE[mode],
         )
         return grad_logits

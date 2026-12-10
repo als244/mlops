@@ -1,4 +1,4 @@
-"""MoonEP transport, Quack GEMMs and SonicMoE routing."""
+"""MoonEP transport, Quack GEMMs and MLOps routing."""
 
 from importlib import import_module
 
