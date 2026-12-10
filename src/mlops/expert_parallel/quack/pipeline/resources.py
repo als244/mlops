@@ -63,6 +63,10 @@ class ChunkResources(RuntimeResources):
         )
 
     def _make_math(self):
+        if self.cfg.compute_precision == "fp8_block":
+            from .block_fp8 import BlockExperts
+
+            return BlockExperts(self.chunk_cfg, self.banks[0])
         from .fp8 import ChunkFP8Experts
 
         math_type = (

@@ -38,6 +38,7 @@ class MoEConfig:
         None  # Derived from compute_precision; legacy explicit values are checked.
     )
     compute_precision: str = "bf16"  # bf16 | fp8_current | fp8_block (LoRA)
+    block_activation_group_size: int | None = None
     swiglu_limit: float | None = None  # Routed and shared activation clamp (LoRA).
     activation_transport: str = "bf16"  # FP8 transport is an explicit opt-in.
     reuse_communication_buffers: bool = True
@@ -156,6 +157,14 @@ class MoEConfig:
             raise ValueError("weight_transport must be bf16 or fp8")
         if self.compute_precision not in ("bf16", "fp8_current", "fp8_block"):
             raise ValueError("QuACK SM90 supports bf16, fp8_current or fp8_block")
+        if self.block_activation_group_size is not None and (
+            self.compute_precision != "fp8_block"
+            or type(self.block_activation_group_size) is not int
+            or self.block_activation_group_size != 128
+        ):
+            raise ValueError(
+                "grouped activation scaling requires fp8_block and 128 features"
+            )
         if self.compute_precision == "fp8_block" and (
             self.gemm_tuned or self.experimental_gemm_sms is not None
         ):
@@ -221,7 +230,10 @@ class MoEConfig:
 
 
 def config_signature(c):
-    return json.dumps({"abi": 6, "config": asdict(c)}, sort_keys=True, default=str)
+    settings = asdict(c)
+    if settings["block_activation_group_size"] is None:
+        del settings["block_activation_group_size"]
+    return json.dumps({"abi": 6, "config": settings}, sort_keys=True, default=str)
 
 
 def _configuration(spec):

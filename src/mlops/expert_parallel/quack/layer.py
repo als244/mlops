@@ -29,10 +29,6 @@ class QuackMoE(nn.Module):
     def __init__(self, config, ep_group=None, *, buffer, device=None):
         if type(self) is QuackMoE and config.swiglu_limit is not None:
             raise ValueError("Clamped SwiGLU currently requires QuackMoELoRA")
-        if type(self) is QuackMoE and config.compute_precision == "fp8_block":
-            raise ValueError(
-                "Block FP8 expert parallelism currently requires QuackMoELoRA"
-            )
         from . import _initialize
 
         _initialize()
@@ -70,10 +66,6 @@ class QuackMoE(nn.Module):
             raise NotImplementedError("portable construction supports QuackMoE only")
         if config.swiglu_limit is not None:
             raise ValueError("Clamped SwiGLU currently requires QuackMoELoRA")
-        if config.compute_precision == "fp8_block":
-            raise ValueError(
-                "Block FP8 expert parallelism currently requires QuackMoELoRA"
-            )
         return cls._from_resource(config, name, device=device)
 
     @classmethod
@@ -188,7 +180,7 @@ class QuackMoE(nn.Module):
 
     def compute_state_report(self):
         runtime = _runtime(self._handle)
-        return {
+        report = {
             "backend": "quack",
             "shared_expert_after_first_dispatch": True,
             "experimental_gemm_sms": self.config.experimental_gemm_sms,
@@ -215,6 +207,21 @@ class QuackMoE(nn.Module):
             "pointers": [b.pointers() for b in runtime.banks],
             "gpu_fp32_master_bytes": 0,
         }
+
+        if self.config.compute_precision == "fp8_block":
+            report.update(
+                fp8_recipe="E4M3 weights with FP32 scales per 128x128 block",
+                block_activation_group_size=self.config.block_activation_group_size,
+                fp8_quantization=(
+                    "per-128-feature activation scales"
+                    if self.config.block_activation_group_size
+                    else "per-row activation scales"
+                ),
+                fp8_wgrad_policy="BF16 grouped products with FP32 accumulation",
+                chunk_fp8_training="Weight gradients accumulate across token chunks",
+                compute_weight_copies_per_projection=1,
+            )
+        return report
 
     def replicated_parameters(self):
         yield self.router_weight

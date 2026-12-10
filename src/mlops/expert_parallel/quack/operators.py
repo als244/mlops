@@ -7,6 +7,7 @@ import math
 import torch
 from torch import Tensor
 
+from ...block_fp8 import BlockFP8Weight
 from ..parameters import BF16ComputeWeight
 from .config import _configuration, config_signature
 from .parameters.fp8 import QuackFP8Weight
@@ -110,7 +111,9 @@ def _fp8_forward(
     handle: int,
     spec: str,
 ) -> tuple[Tensor, list[Tensor]]:
-    return _checked(handle, spec).forward(x, p, ids, hist, weights[:4], weights[4:])
+    return _checked(handle, spec).forward(
+        x, p, ids, hist, weights[: len(weights) // 2], weights[len(weights) // 2 :]
+    )
 
 
 _fp8_forward.register_fake(_f_fake)
@@ -120,7 +123,9 @@ _fp8_forward.register_fake(_f_fake)
 def _fp8_backward(
     dy: Tensor, weights: list[Tensor], state: list[Tensor], handle: int, spec: str
 ) -> tuple[Tensor, Tensor, list[Tensor]]:
-    return _checked(handle, spec).backward(dy, weights[:4], weights[4:], state)
+    return _checked(handle, spec).backward(
+        dy, weights[: len(weights) // 2], weights[len(weights) // 2 :], state
+    )
 
 
 @_fp8_backward.register_fake
@@ -212,6 +217,7 @@ _EFFECT_HANDLES = []
 for op in (_forward, _backward_op):
     op.register_torch_dispatch(BF16ComputeWeight, _dispatch)
     op.register_torch_dispatch(QuackFP8Weight, _fp8_dispatch)
+    op.register_torch_dispatch(BlockFP8Weight, _fp8_dispatch)
 for name in (
     "forward",
     "backward",

@@ -85,6 +85,7 @@ class QuackMoELoRA(QuackMoE):
             "backend": "quack",
             "training": "lora",
             "precision": self.config.compute_precision,
+            "block_activation_group_size": self.config.block_activation_group_size,
             "weight_orientations": 2
             if self.config.compute_precision == "fp8_current"
             else 1,

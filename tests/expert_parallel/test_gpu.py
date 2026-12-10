@@ -178,3 +178,44 @@ def test_clamped_lora(ep_environment, request, precision, portable):
         output,
         timeout,
     )
+
+
+@pytest.mark.parametrize("lora", [False, True])
+def test_block_activation_groups(ep_environment, request, lora):
+    if request.config.getoption("--ep-backend") == "te":
+        pytest.skip("Quack block-FP8 projection")
+    root, world_size, timeout = ep_environment
+    output = root / ("block128-lora" if lora else "block128-full")
+    worker = "lora" if lora else "quack"
+    args = [
+        "--outdir",
+        str(output),
+        "--precision",
+        "fp8_block",
+        "--tokens",
+        "251",
+        "--dim",
+        "512",
+        "--hidden",
+        "256",
+        "--experts",
+        "8",
+        "--top-k",
+        "4",
+    ]
+    if lora:
+        args.extend(
+            [
+                "--backend",
+                "quack",
+                "--block-activation-group-size",
+                "128",
+                "--portable",
+                "--execution",
+                "both",
+                "--no-shared",
+            ]
+        )
+    else:
+        args.append("--compiled")
+    run(worker_command(worker, world_size, output) + args, output, timeout)

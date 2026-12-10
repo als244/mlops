@@ -50,7 +50,6 @@ def initialize_expert_parameter(config, bank):
                 destination.copy_(value)
         return nn.Parameter(
             BlockFP8Weight(*components, dtype=config.weight_grad_dtype),
-            requires_grad=False,
         )
 
     from quack.gemm_w4 import quantize_act_per_token_fp8

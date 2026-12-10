@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from ...block_fp8 import BlockFP8Weight
 from ..parameters import BF16ComputeWeight
 from .config import _configuration
 from .operators import _checked, _fake_state
@@ -73,7 +74,13 @@ def _fp8_forward(
     spec: str,
 ) -> tuple[Tensor, list[Tensor]]:
     return _checked(handle, spec).forward(
-        x, p, ids, hist, weights[:4], weights[4:], shared_weights=shared_weights
+        x,
+        p,
+        ids,
+        hist,
+        weights[: len(weights) // 2],
+        weights[len(weights) // 2 :],
+        shared_weights=shared_weights,
     )
 
 
@@ -91,7 +98,12 @@ def _fp8_backward(
     spec: str,
 ) -> tuple[Tensor, Tensor, list[Tensor], list[Tensor]]:
     return _checked(handle, spec).backward(
-        dy, weights[:4], weights[4:], state, x=x, shared_weights=shared_weights
+        dy,
+        weights[: len(weights) // 2],
+        weights[len(weights) // 2 :],
+        state,
+        x=x,
+        shared_weights=shared_weights,
     )
 
 
@@ -202,6 +214,7 @@ _EFFECT_HANDLES = []
 for op in (_forward, _backward_op):
     op.register_torch_dispatch(BF16ComputeWeight, _dispatch)
     op.register_torch_dispatch(QuackFP8Weight, _fp8_dispatch)
+    op.register_torch_dispatch(BlockFP8Weight, _fp8_dispatch)
 for name in (
     "forward",
     "backward",

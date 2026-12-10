@@ -64,6 +64,15 @@ def test_dynamic_activation_groups_follow_gathered_logical_columns(interleaved):
     gather = torch.randint(0, 47, (27,), device="cuda", dtype=torch.int32)
     weight = torch.randn(2, 192, 320, device="cuda", dtype=torch.float32)
     raw, scales = encode(weight)
+
+    # NVLink-prefetch slots can have independent payload and scale pitches.
+    def pitched(tensor, padding):
+        shape = tensor.shape
+        backing = tensor.new_zeros((shape[0], shape[1] * shape[2] + padding))
+        view = backing[:, : shape[1] * shape[2]].view(shape)
+        return view.copy_(tensor)
+
+    raw, scales = pitched(raw, 256), pitched(scales, 32)
     offsets = torch.tensor([0, 17, 27], device="cuda", dtype=torch.int32)
     out = grouped_block_gemm(
         x,

@@ -116,6 +116,7 @@ def main():
         choices=["bf16", "fp8_current", "fp8_block"],
         default="bf16",
     )
+    p.add_argument("--block-activation-group-size", type=int, choices=[128])
     p.add_argument("--activation-transport", choices=["bf16", "fp8"], default="bf16")
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--dim", type=int, default=128)
@@ -160,6 +161,7 @@ def main():
             "num_buffers": args.num_buffers,
             "activation_transport": args.activation_transport,
             "swiglu_limit": args.swiglu_limit,
+            "block_activation_group_size": args.block_activation_group_size,
         }
         if BACKEND == "quack"
         else {}

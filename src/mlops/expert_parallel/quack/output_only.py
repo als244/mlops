@@ -18,7 +18,7 @@ from .operators import _checked
 def _call(x, p, ids, weights, hist, handle, spec, shared_weights=None):
     runtime = _checked(handle, spec)
     w1, w2 = (
-        (weights[:4], weights[4:])
+        (weights[: len(weights) // 2], weights[len(weights) // 2 :])
         if runtime.cfg.compute_precision != "bf16"
         else weights
     )

@@ -101,8 +101,10 @@ def test_portable_lora_owns_factors_and_preserves_its_runtime_contract(
         for parameter in a.expert_parameters():
             assert len(parameter.components()) == 2
             assert not hasattr(parameter, "_transposed")
-        with pytest.raises(ValueError, match="requires QuackMoELoRA"):
-            QuackMoE.from_resource(config, "test.unsupported.full", device=device)
+        full = QuackMoE.from_resource(config, "test.full.block", device=device)
+        for parameter in full.expert_parameters():
+            assert parameter.requires_grad
+            assert len(parameter.components()) == 2
     assert [tuple(p.shape) for p in a.lora_parameters()] == [
         (4, 16, 256),
         (4, 256, 16),

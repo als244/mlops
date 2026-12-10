@@ -7,9 +7,12 @@ from quack.gemm_interface import gemm_act, gemm_tuned
 from mlops.kernels.quack_moe.bf16 import _gemm
 from mlops.kernels.quack_moe.pointwise import _Pointwise
 from mlops.kernels.quack_moe.policy import select_policy
-from mlops.kernels.quack_moe.rows import FP8Rows, quantized_rows
-from mlops.kernels.quack_moe.scale_rows import scale_rows
-from mlops.kernels.quack_moe.swiglu_rows import routed_swiglu_rows_backward
+from mlops.kernels.quack_moe.rows import (
+    bf16_rows,
+    down_derivative,
+    quantized_rows,
+    scaled_rows,
+)
 from mlops.kernels.quack_moe.wgrad import scaled_fp8
 
 LORA_GEMM = GemmConfig(
@@ -20,34 +23,6 @@ LORA_GEMM = GemmConfig(
     is_dynamic_persistent=False,
     device_capacity=9,
 )
-
-
-def bf16_rows(value):
-    return (
-        scale_rows(value.data, value.scales, dtype=torch.bfloat16)
-        if isinstance(value, FP8Rows)
-        else value
-    )
-
-
-def scaled_rows(value, probabilities, out):
-    """Each routed row scaled by its route score in FP32 and rounded once into
-    ``out``, which keeps the rows' dtype."""
-    if out.dtype != value.dtype:
-        raise ValueError("A routed output keeps its rows' dtype")
-    return scale_rows(value, probabilities, out=out)
-
-
-def down_derivative(preact, r, probabilities, swiglu_limit=None):
-    """``(dpreact, a', dscore)`` of a routed down projection from the cotangent
-    ``r`` of each unscaled row: the interleaved pre-activation gradient, the
-    score-scaled activation, both BF16, and the score gradient in FP32."""
-    if preact.dtype != torch.bfloat16:
-        raise ValueError("Expected BF16 pre-activation rows")
-    dscore, dpreact, scaled = routed_swiglu_rows_backward(
-        r, preact, probabilities, scaled_activation=True, limit=swiglu_limit
-    )
-    return dpreact, scaled, dscore
 
 
 class LoRAExperts:

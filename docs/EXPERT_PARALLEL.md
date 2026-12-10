@@ -346,20 +346,21 @@ limit applies to routed and shared experts in BF16, `fp8_current` and `fp8_block
 It is included in named-resource signatures. Full-training Quack layers and TE
 do not currently accept this option.
 
-For a frozen block-scaled FP8 checkpoint on Hopper, set
-`QuackMoEConfig(compute_precision="fp8_block", ...)`. Each routed weight is a
-`BlockFP8Weight`: one E4M3 payload and FP32 scales for its 128×128 blocks. It uses
-MLOps' existing Quack SM90 block GEMMs, including tile transposition in shared
-memory for input gradients. There is no persistent second weight orientation,
-full BF16 dequantized weight, or base-weight gradient allocation. The EP runtime
-still needs its normal communication and replica banks; this option removes the
-second quantization orientation, not those EP resources.
+For block-scaled FP8 checkpoints on Hopper, `QuackMoE` and `QuackMoELoRA`
+accept `compute_precision="fp8_block"`. Each expert matrix stores one E4M3
+payload and FP32 scales for its 128×128 blocks. The same weight supports the
+forward projection and its input gradient. Set `block_activation_group_size=128`
+for dynamic E4M3 activation scales along each group of 128 input features. The
+default uses one scale per row. Each rank computes the scales on the rows it
+receives for its GEMM. Activation transport has its own precision setting.
 
-The block base's gate/up rows use checkpoint order (all gate rows, then all up
-rows). LoRA factors retain adjacent gate/up rows, as in other Quack EP modes;
-the projection kernels map between those orders. Loading a checkpoint must
-preserve both the payload and scales. Full expert training with Quack block
-storage is currently rejected. Fixed GEMM policies are required.
+The block base stores all gate rows followed by all up rows, preserving the
+checkpoint's scale coordinates. The projection kernels write adjacent gate/up
+activation columns for SwiGLU. Routed LoRA B factors use that same adjacent
+order. Full expert training computes weight gradients with BF16 grouped
+products and FP32 accumulation in checkpoint order. The optimizer can publish a
+new block payload and new scales from its master using `requantize_block_fp8`.
+These kernels use fixed GEMM policies.
 
 ## Package organization
 
@@ -400,7 +401,7 @@ The gate runs 28 model configurations plus public-API coexistence, MoonEP
 planning, shared expert-bank reuse, FP8 parameter publication, FP8 group
 quantizer and large-offset FP8 quantizer checks. It covers
 full training and LoRA, save/recompute, BF16 and FP8-current, TE FP8-block,
-single-copy Quack FP8-block LoRA, and
+single-copy Quack FP8-block full training and LoRA, 128-feature activation scaling, and
 Quack's four-chunk/two-buffer path (including FP8 dispatch). LoRA checks both
 eager and compiled execution. Full-training checks use compiled entrypoints.
 The independent PyTorch reference uses identical expert assignments and checks

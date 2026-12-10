@@ -193,6 +193,8 @@ if triton is not None:
         N,
         K,
         A_STRIDE,
+        W_EXPERT_STRIDE,
+        SCALE_EXPERT_STRIDE,
         BLOCKS_N,
         BLOCKS_K,
         COL_TILES,
@@ -261,22 +263,34 @@ if triton is not None:
             if TRANSPOSED:
                 # dx = dy @ W[e]: W[e] is [K, N], read along its rows (MN-major).
                 w = tl.load(
-                    W + expert * K * N + k[:, None].to(tl.int64) * N + cols[None, :],
+                    W
+                    + expert * W_EXPERT_STRIDE
+                    + k[:, None].to(tl.int64) * N
+                    + cols[None, :],
                     k_mask[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 scale = tl.load(
-                    W_SCALE + (expert * BLOCKS_K + block_k) * BLOCKS_N + block_n
+                    W_SCALE
+                    + expert * SCALE_EXPERT_STRIDE
+                    + block_k * BLOCKS_N
+                    + block_n
                 )
             else:
                 # y = x @ W[e]ᵀ: W[e] is [N, K], read along K (K-major).
                 w = tl.load(
-                    W + expert * N * K + cols[None, :].to(tl.int64) * K + k[:, None],
+                    W
+                    + expert * W_EXPERT_STRIDE
+                    + cols[None, :].to(tl.int64) * K
+                    + k[:, None],
                     k_mask[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 scale = tl.load(
-                    W_SCALE + (expert * BLOCKS_N + block_n) * BLOCKS_K + block_k
+                    W_SCALE
+                    + expert * SCALE_EXPERT_STRIDE
+                    + block_n * BLOCKS_K
+                    + block_k
                 )
             if FP8_MATH:
                 partial = tl.dot(a, w, out_dtype=tl.float32, max_num_imprecise_acc=128)
@@ -333,6 +347,7 @@ def grouped_block_gemm(
     interleaved_rows=False,
     math="fp8",
     out_dtype=torch.bfloat16,
+    out=None,
     block_rows=None,
     block_cols=None,
     num_warps=None,
@@ -344,7 +359,8 @@ def grouped_block_gemm(
 
     ``rows`` is E4M3 with ``row_scale [R]`` (one per row) or bf16; ``gather``
     picks each output row's operand row, else the rows are already
-    expert-sorted. ``offsets [E + 1]`` bounds each expert's output rows.
+    expert-sorted. Each weight matrix and scale grid is row-major. Their
+    expert strides may include padding. ``offsets [E + 1]`` bounds each expert's output rows.
     ``interleave_out`` writes the gate and up halves of N side by side;
     ``interleaved_rows`` reads ``rows`` with them side by side while the
     weight's K axis holds gate rows then up rows. ``math`` is ``"fp8"`` (both
@@ -370,7 +386,17 @@ def grouped_block_gemm(
         raise ValueError(f"Expected rows [*, {k}] with contiguous columns")
     if (interleave_out and n % 2) or (interleaved_rows and k % 2):
         raise ValueError("An interleaved gate/up axis has an even width")
-    out = torch.empty(count, n, dtype=out_dtype, device=rows.device)
+    if out is None:
+        out = torch.empty(count, n, dtype=out_dtype, device=rows.device)
+    elif (
+        out.shape != (count, n)
+        or out.device != rows.device
+        or out.dtype != out_dtype
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "output must be a contiguous [rows, N] tensor with the requested device and dtype"
+        )
     if addend is not None and (addend.shape != out.shape or not addend.is_contiguous()):
         raise ValueError("The addend must be a contiguous [rows, N] tensor")
     if count == 0 or n == 0:
@@ -421,6 +447,8 @@ def grouped_block_gemm(
         n,
         k,
         rows.stride(0),
+        data.stride(0),
+        scale.stride(0),
         scale.shape[2] if transposed else scale.shape[1],
         scale.shape[1] if transposed else scale.shape[2],
         col_tiles,

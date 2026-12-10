@@ -39,7 +39,9 @@ def main():
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--top-k", type=int, default=2)
-    parser.add_argument("--precision", choices=["bf16", "fp8_current"], default="bf16")
+    parser.add_argument(
+        "--precision", choices=["bf16", "fp8_current", "fp8_block"], default="bf16"
+    )
     parser.add_argument(
         "--activation-transport", choices=["bf16", "fp8"], default="bf16"
     )
@@ -70,6 +72,7 @@ def main():
         tokens_per_rank=args.tokens,
         num_comm_sms=16,
         compute_precision=args.precision,
+        block_activation_group_size=128 if args.precision == "fp8_block" else None,
         activation_transport=args.activation_transport,
         router_dtype={"fp32": torch.float32, "bf16": torch.bfloat16}[args.router_dtype],
         router_weight_grad_dtype={"fp32": torch.float32, "bf16": torch.bfloat16}[
@@ -134,7 +137,13 @@ def main():
     local = []
     for w in layer.expert_parameters():
         data = rowwise_payload(w).detach().cpu()
-        if args.precision != "bf16":
+        if args.precision == "fp8_block":
+            from mlops.kernels.block_fp8 import dequantize_blocks
+
+            data = dequantize_blocks(
+                data, w._scale.detach().cpu(), dtype=torch.bfloat16
+            )
+        elif args.precision == "fp8_current":
             data = (data.float() * w._scale.detach().cpu()[..., None]).bfloat16()
         local.append(data)
     peers = [None] * world
@@ -182,8 +191,11 @@ def main():
             ref_args[0],
             all_ids,
             ref_args[1],
-            ref_args[2][:, 0::2],
-            ref_args[2][:, 1::2],
+            *(
+                ref_args[2].chunk(2, dim=1)
+                if args.precision == "fp8_block"
+                else (ref_args[2][:, 0::2], ref_args[2][:, 1::2])
+            ),
             ref_args[3],
         )
         gref = torch.autograd.grad(yref, ref_args, all_dy)

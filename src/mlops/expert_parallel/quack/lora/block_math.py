@@ -7,6 +7,7 @@ Communication, factor gradients and accumulation use the existing LoRA runtime.
 """
 
 from mlops.kernels.quack_moe.pointwise import _Pointwise
+from mlops.kernels.quack_moe.rows import bf16_rows, down_derivative, scaled_rows
 from mlops.providers.sonicmoe.block_fp8 import (
     BlockWeight,
     input_gradient_rows,
@@ -14,13 +15,7 @@ from mlops.providers.sonicmoe.block_fp8 import (
     lora_up_projection,
 )
 
-from .math import LoRAExperts, bf16_rows, down_derivative, scaled_rows
-
-
-def _weight(components):
-    # MoonEP aligns each expert's communication slot. The GEMM reads a compact
-    # scale grid; gather only that small grid, never the FP8 weight payload.
-    return BlockWeight(components[0], components[1].contiguous())
+from .math import LoRAExperts
 
 
 class BlockLoRAExperts(LoRAExperts):
@@ -34,7 +29,12 @@ class BlockLoRAExperts(LoRAExperts):
         z = self._low(x, a, cu)
         contribution = self._low(z, b, cu, scale=self.lora.scale)
         preact, activation = lora_up_projection(
-            x, _weight(weight), contribution, cu, limit=self.cfg.swiglu_limit
+            x,
+            BlockWeight.from_expert_slots(weight, self.cfg.block_activation_group_size),
+            contribution,
+            cu,
+            limit=self.cfg.swiglu_limit,
+            group_size=self.cfg.block_activation_group_size,
         )
         self.pw.mask_tail(preact, cu[-1:])
         self.pw.mask_tail(activation, cu[-1:])
@@ -44,12 +44,23 @@ class BlockLoRAExperts(LoRAExperts):
         a, b = self.banks[1].factors.compute_weights
         z = self._low(activation, a, cu)
         contribution = self._low(z, b, cu, scale=self.lora.scale)
-        value = lora_down_projection(activation, _weight(weight), contribution, cu)
+        value = lora_down_projection(
+            activation,
+            BlockWeight.from_expert_slots(weight, self.cfg.block_activation_group_size),
+            contribution,
+            cu,
+            group_size=self.cfg.block_activation_group_size,
+        )
         self.pw.mask_tail(value, cu[-1:])
         return scaled_rows(value, probabilities, out)
 
     def down_backward(self, dy, weight, preact, probabilities, cu):
-        r = input_gradient_rows(bf16_rows(dy), _weight(weight), cu)
+        r = input_gradient_rows(
+            bf16_rows(dy),
+            BlockWeight.from_expert_slots(weight, self.cfg.block_activation_group_size),
+            cu,
+            group_size=self.cfg.block_activation_group_size,
+        )
         a, b = self.banks[1].factors.compute_weights
         dz = self._low(dy, b, cu, transpose=False, scale=self.lora.scale)
         r = self._low(dz, a, cu, transpose=False, add=r)
@@ -57,7 +68,11 @@ class BlockLoRAExperts(LoRAExperts):
 
     def input_gradient(self, dpreact, weight, cu, out):
         base = input_gradient_rows(
-            bf16_rows(dpreact), _weight(weight), cu, gate_up=True
+            bf16_rows(dpreact),
+            BlockWeight.from_expert_slots(weight, self.cfg.block_activation_group_size),
+            cu,
+            gate_up=True,
+            group_size=self.cfg.block_activation_group_size,
         )
         a, b = self.banks[0].factors.compute_weights
         dz = self._low(dpreact, b, cu, transpose=False, scale=self.lora.scale)

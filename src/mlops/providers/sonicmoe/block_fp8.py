@@ -36,6 +36,12 @@ class BlockWeight(NamedTuple):
     data: torch.Tensor  # E4M3 [E, out, in], rows in nn.Linear order
     scale: torch.Tensor  # FP32 [E, ceil(out / 128), ceil(in / 128)]
 
+    @classmethod
+    def from_expert_slots(cls, components, group_size):
+        """Use the aligned expert pitch directly for 128-feature GEMMs."""
+        data, scales = components
+        return cls(data, scales if group_size == 128 else scales.contiguous())
+
     @property
     def shape(self):
         return self.data.shape
@@ -111,11 +117,25 @@ def _project(rows, scales, weight: BlockWeight, offsets, dtype, c=None):
     return _gemm(rows, scales, weight, offsets, dtype, **options)
 
 
-def up_projection(h2_flat, w13: BlockWeight, offsets, gather, limit=None):
+def up_projection(
+    h2_flat, w13: BlockWeight, offsets, gather, limit=None, *, group_size=None
+):
     """Gather and quantize the routed rows, project through ``w13`` and apply
     SwiGLU (clamped at ``limit`` when given): ``(h, a)``, ``h`` interleaved."""
     from mlops.kernels.quack_moe.swiglu_rows import swiglu_rows
 
+    if group_size == 128:
+        h = _gemm(
+            h2_flat,
+            None,
+            w13,
+            offsets,
+            h2_flat.dtype,
+            gather=gather,
+            interleave_out=True,
+            math="fp8_dynamic",
+        )
+        return h, swiglu_rows(h, limit=limit)
     rows, scales = _rows()(h2_flat, gather=gather)
     if _fused_up(h2_flat, w13):
         return _kernels().block_fp8_gemm_swiglu(
@@ -125,8 +145,10 @@ def up_projection(h2_flat, w13: BlockWeight, offsets, gather, limit=None):
     return h, swiglu_rows(h, limit=limit)
 
 
-def project_down(a, w2: BlockWeight, offsets):
+def project_down(a, w2: BlockWeight, offsets, *, group_size=None):
     """``y = a @ w2ᵀ`` per expert from the activation rows."""
+    if group_size == 128:
+        return _gemm(a, None, w2, offsets, a.dtype, math="fp8_dynamic")
     rows, scales = _rows()(a)
     return _project(rows, scales, w2, offsets, a.dtype)
 
@@ -141,7 +163,14 @@ def project_down_from_preactivation(h, w2: BlockWeight, offsets, limit=None):
 
 
 def input_gradient_rows(
-    cotangent, weight: BlockWeight, offsets, gather=None, gate_up=False
+    cotangent,
+    weight: BlockWeight,
+    offsets,
+    gather=None,
+    gate_up=False,
+    *,
+    group_size=None,
+    out=None,
 ):
     """``rows @ W`` per expert: ``dx = dh @ w13`` or ``da = dy @ w2``, the rows
     gathered from ``cotangent`` by ``gather`` when given.
@@ -154,6 +183,19 @@ def input_gradient_rows(
     ``dh`` the quantizer reads gate columns first, matching ``w13``'s
     gate-then-up rows. The two calls belong together: the K order is a
     contract between them."""
+    if group_size == 128:
+        return _gemm(
+            cotangent,
+            None,
+            weight,
+            offsets,
+            cotangent.dtype,
+            gather=gather,
+            out=out,
+            transposed=True,
+            interleaved_rows=gate_up,
+            math="fp8_dynamic",
+        )
     from mlops.kernels.quack_moe.block_fp8_gemm import (
         block_fp8_transposed_gemm,
     )
@@ -162,7 +204,7 @@ def input_gradient_rows(
         cotangent, gather=gather, transposed_gemm=True, gate_up=gate_up
     )
     return block_fp8_transposed_gemm(
-        rows, scales, weight.data, weight.scale, offsets=offsets
+        rows, scales, weight.data, weight.scale, offsets=offsets, out=out
     )
 
 
@@ -196,11 +238,26 @@ def down_backward_activations(
     return dh, a_prime, dscore
 
 
-def lora_up_projection(x, w13: BlockWeight, c, offsets, gather=None, limit=None):
+def lora_up_projection(
+    x, w13: BlockWeight, c, offsets, gather=None, limit=None, *, group_size=None
+):
     """``h = x @ w13ᵀ + c`` per expert, ``c`` the LoRA term in the interleaved
     column order, then SwiGLU (clamped at ``limit``): ``(h, a)``."""
     from mlops.kernels.quack_moe.swiglu_rows import swiglu_rows
 
+    if group_size == 128:
+        h = _gemm(
+            x,
+            None,
+            w13,
+            offsets,
+            x.dtype,
+            gather=gather,
+            addend=c,
+            interleave_out=True,
+            math="fp8_dynamic",
+        )
+        return h, swiglu_rows(h, limit=limit)
     rows, scales = _rows()(x, gather=gather)
     if _fused_up(x, w13) and _bf16(c):
         return _kernels().block_fp8_gemm_swiglu(
@@ -218,8 +275,10 @@ def lora_up_projection(x, w13: BlockWeight, c, offsets, gather=None, limit=None)
     return h, swiglu_rows(h, limit=limit)
 
 
-def lora_down_projection(a, w2: BlockWeight, c, offsets):
+def lora_down_projection(a, w2: BlockWeight, c, offsets, *, group_size=None):
     """``y = a @ w2ᵀ + c`` per expert, ``c`` the LoRA term."""
+    if group_size == 128:
+        return _gemm(a, None, w2, offsets, a.dtype, addend=c, math="fp8_dynamic")
     rows, scales = _rows()(a)
     return _project(rows, scales, w2, offsets, a.dtype, c=c)
 
