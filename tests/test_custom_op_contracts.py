@@ -192,6 +192,7 @@ BACKWARD_OPERATORS = {
     "qwen4_normalized_dot_bwd",
     "qwen4_ple_conv_bwd",
     "selected_block_gqa_bwd",
+    "selected_block_gqa_grouped_bwd",
     "dynamic_residual_conv_backward",
     "message_gate_backward_rows",
     "packed_residual_conv_dx",

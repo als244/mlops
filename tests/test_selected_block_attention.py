@@ -224,3 +224,85 @@ def test_selection_orders_every_requested_rank(pools, keep, monkeypatch):
     torch.testing.assert_close(
         result[0, :, -1].cpu(), torch.arange(1, 8, dtype=torch.int32)
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_grouped_kv_backward_preserves_block_multiplicity_and_packing():
+    from mlops.kernels.selected_attention_backward import grouped_backward
+
+    torch.manual_seed(418)
+    batch, tokens, heads, groups, width, block = 2, 73, 16, 2, 256, 4
+    q, k, v = (
+        torch.randn(batch, tokens, h, width, device="cuda", dtype=torch.bfloat16)
+        for h in (heads, groups, groups)
+    )
+    row = torch.arange(tokens, device="cuda").expand(batch, -1)
+    split = torch.tensor([[27], [34]], device="cuda")
+    begin = torch.where(row < split, 0, split)
+    starts = torch.stack((begin, row - (row - begin) % block, begin, row + 1), -1).int()
+    starts[:, ::11] = -1
+    grad = torch.randn_like(q)
+    actual, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, block)
+    derivatives = grouped_backward(q, k, v, starts, actual, lse, grad, block)
+
+    # Repeated or overlapping blocks put a key into the softmax more than once.
+    # Log multiplicity reproduces that distribution using independent dense SDPA.
+    keys = torch.arange(tokens, device="cuda")
+    copies = (
+        (starts[..., None] >= 0)
+        & (starts[..., None] <= keys)
+        & (keys < starts[..., None] + block)
+    ).sum(2)
+    bias = copies.float().log().masked_fill(keys > row[..., None], -torch.inf)
+    ref = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    rq, rk, rv = (x.transpose(1, 2) for x in ref)
+    expected = F.scaled_dot_product_attention(
+        rq,
+        rk.repeat_interleave(heads // groups, 1),
+        rv.repeat_interleave(heads // groups, 1),
+        attn_mask=bias[:, None],
+    ).transpose(1, 2)
+    grads = torch.autograd.grad(expected, ref, grad.float())
+    for got, want in zip((actual, *derivatives), (expected, *grads), strict=True):
+        assert torch.isfinite(got).all()
+        relative = (got.float() - want).norm() / want.norm()
+        assert relative < 0.008
+        torch.testing.assert_close(got.float(), want, atol=0.08, rtol=0.04)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_long_grouped_backward_uses_saved_selection_across_query_windows():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from mlops.operator_metadata.chunking import COMPLETE_SEQUENCE_TARGETS
+
+    torch.manual_seed(4097)
+    tokens = 4097
+    q, k, v = [
+        torch.randn(
+            1, tokens, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        for h in (16, 2, 2)
+    ]
+    row = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    starts = torch.full((1, tokens, 513), -1, dtype=torch.int32, device="cuda")
+    starts[0, :, :3] = torch.stack((row % 13, row - row % 4, row % 13), -1)
+    grad = torch.randn_like(q)
+
+    def vjp(q, k, v, starts, grad):
+        out = selected_block_attention(q, k, v, starts, 4)
+        return torch.autograd.grad(out, (q, k, v), grad)
+
+    graph = make_fx(vjp, tracing_mode="fake")(q, k, v, starts, grad)
+    calls = [node.target for node in graph.graph.nodes if node.op == "call_function"]
+    grouped = torch.ops.mlops.selected_block_gqa_grouped_bwd.default
+    assert grouped in calls
+    assert str(grouped) in COMPLETE_SEQUENCE_TARGETS
+    assert torch.ops.mlops.selected_block_gqa_bwd.default not in calls
+    actual = graph(q, k, v, starts, grad)
+    out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
+    reference = torch.ops.mlops.selected_block_gqa_bwd(
+        grad, q, k, v, starts, out, lse, 4
+    )
+    for got, want in zip(actual, reference, strict=True):
+        assert (got.float() - want.float()).norm() / want.float().norm() < 0.001

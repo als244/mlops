@@ -69,6 +69,30 @@ def _bwd(
     return apply(q, k, v, starts, block_size, grad=grad.contiguous(), out=out, lse=lse)
 
 
+@torch.library.custom_op("mlops::selected_block_gqa_grouped_bwd", mutates_args=())
+def _grouped_bwd(
+    grad: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    starts: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Device choice belongs inside the op so graph capture can run on a CPU host.
+    if torch.cuda.get_device_capability(q.device) not in ((8, 6), (9, 0), (12, 0)):
+        from ...kernels.selected_attention import apply
+
+        return apply(
+            q, k, v, starts, block_size, grad=grad.contiguous(), out=out, lse=lse
+        )
+    from ...kernels.selected_attention_backward import grouped_backward
+
+    return grouped_backward(q, k, v, starts, out, lse, grad.contiguous(), block_size)
+
+
+@_grouped_bwd.register_fake
 @_bwd.register_fake
 def _bwd_fake(grad, q, k, v, starts, out, lse, block_size):
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
@@ -82,7 +106,18 @@ def _ctx(ctx, inputs, output):
 
 
 def _autograd(ctx, grad, _lse):
-    return (*_bwd(grad, *ctx.saved_tensors, ctx.block_size), None, None)
+    q, k, v, starts, out, lse = ctx.saved_tensors
+    # A separate operator gives archived graphs their original scratch layout.
+    grouped = (
+        q.dtype == torch.bfloat16
+        and q.shape[1] >= 4096
+        and q.shape[2:] == (16, 256)
+        and k.shape[2] == 2
+        and starts.shape[-1] == 513
+        and ctx.block_size == 4
+    )
+    op = _grouped_bwd if grouped else _bwd
+    return (*op(grad, q, k, v, starts, out, lse, ctx.block_size), None, None)
 
 
 _fwd.register_autograd(_autograd, setup_context=_ctx)
@@ -93,7 +128,7 @@ def _forward_flops(q, k, v, starts, block_size, out_val=None):
     return 4 * q.numel() * starts.shape[-1] * block_size
 
 
-@flop_formula(_bwd)
+@flop_formula(_bwd, _grouped_bwd)
 def _backward_flops(grad, q, k, v, starts, out, lse, block_size, out_val=None):
     return 10 * q.numel() * starts.shape[-1] * block_size
 

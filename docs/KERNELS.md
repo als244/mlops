@@ -75,14 +75,28 @@ The 512-block selection at 64K uses 64 MiB of scores and 4 MiB of candidate
 IDs. At 128K, the same score budget covers 512 queries and the candidate
 buffer occupies 2 MiB.
 
-`selected_block_attention` reads the grouped keys and values at these starts.
-In Nsight, `mlops_selected_block_gqa_forward` computes online softmax with
-FP32 accumulators for FP16 and BF16 inputs. `mlops_selected_block_gqa_backward`
-recomputes probabilities from the saved log-sum-exp and accumulates key and
-value gradients in FP32. Both kernels gather their tiles directly into
-registers. PyTorch provides the CPU and FP32 attention path.
+`selected_block_attention` reads the grouped keys and values at the saved
+physical block starts. In Nsight, `mlops_selected_block_gqa_forward` computes
+online softmax with FP32 accumulators for FP16 and BF16 inputs. The selector
+declares its complete result as backward state. The attention forward declares
+its second output, the FP32 log-sum-exp, as backward state. Graph compilers
+can also retain the attended values to eliminate forward replay.
 
-The selector declares its complete result as backward state. The sparse attention forward declares return index 1 (the FP32 log-sum-exp) as compact backward state. Graph compilers can retain the larger activation as well to eliminate forward replay.
+On SM86, SM90 and SM120, long BF16 inputs with 16 query heads, two KV heads,
+head width 256, four-token blocks and 513 selection slots use grouped backward
+from 4,096 tokens per sequence. `_selected_gqa_backward_queries` computes the
+query gradient and saves the rounded softmax probabilities and score gradients
+for a window of up to 2,048 queries. `_selected_gqa_backward_group_starts`
+indexes those queries by the physical blocks they selected.
+`_selected_gqa_backward_kv` sums contributions from up to 64 block selections
+in FP32 before adding them to the key and value gradients. Unaligned starts,
+duplicates and causal tails keep their original contributions.
+
+Per batch element, a full window's coefficient tile occupies 256.5 MiB and
+its membership list occupies about 4 MiB. Both are reused across windows.
+Previously captured graphs and other CUDA geometries use
+`mlops_selected_block_gqa_backward`, which accumulates FP32 gradients by
+query. PyTorch provides the CPU and FP32 attention path.
 
 ## Qwen4 streams and packed lexical memory
 

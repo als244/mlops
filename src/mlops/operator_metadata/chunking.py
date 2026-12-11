@@ -9,6 +9,7 @@ COMPLETE_SEQUENCE_TARGETS = frozenset(
         "mlops.select_compressed_blocks.default",
         "mlops.selected_block_gqa_fwd.default",
         "mlops.selected_block_gqa_bwd.default",
+        "mlops.selected_block_gqa_grouped_bwd.default",
         "mlops.qwen4_compress_keys.default",
         "mlops.qwen4_ngram_indices.default",
         "mlops.qwen4_ple_conv_fwd.default",
