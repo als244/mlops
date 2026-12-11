@@ -16,6 +16,8 @@ from .shared import forward as shared_forward
 class TEMoELoRA(TEMoE):
     def __init__(self, config, ep_group=None, *, buffer, lora=None, device=None):
         self.lora_config = lora or LoRAConfig()
+        if self.lora_config.routed_experts != "per_expert":
+            raise ValueError("use Quack EP for shared or frozen expert adapters")
         super().__init__(config, ep_group, buffer=buffer, device=device)
         for parameter in self.parameters():
             parameter.requires_grad_(False)

@@ -1,4 +1,4 @@
-"""Independent per-expert LoRA reference; imports only PyTorch.
+"""Independent routed LoRA reference; imports only PyTorch.
 
 Routing is supplied by the caller. Gate/up can use adjacent pairs (Quack) or
 contiguous halves (TE), without changing the per-expert parameterization.
@@ -14,10 +14,10 @@ def expert_computation_lora(
     routing_weights,
     gate_up_weight,
     down_weight,
-    gate_up_a,
-    gate_up_b,
-    down_a,
-    down_b,
+    gate_up_a=None,
+    gate_up_b=None,
+    down_a=None,
+    down_b=None,
     *,
     scale=1.0,
     interleaved=False,
@@ -34,14 +34,27 @@ def expert_computation_lora(
     for expert in range(gate_up_weight.shape[0]):
         token, slot = (expert_ids == expert).nonzero(as_tuple=True)
         value = x[token].to(compute_dtype)
-        z = F.linear(value, gate_up_a[expert].to(compute_dtype))
-        pre = (
-            F.linear(value, gate_up_weight[expert].to(compute_dtype)).to(
-                accumulation_dtype
-            )
-            + scale
-            * F.linear(z, gate_up_b[expert].to(compute_dtype)).to(accumulation_dtype)
-        ).to(compute_dtype)
+        pre = F.linear(value, gate_up_weight[expert].to(compute_dtype))
+        if gate_up_a is not None:
+            shared = gate_up_a.shape[1] == 2 * gate_up_b.shape[2]
+            if shared:
+                z = F.linear(value, gate_up_a[0].to(compute_dtype))
+                b = gate_up_b[expert].to(compute_dtype)
+                pieces = (b[::2], b[1::2]) if interleaved else b.chunk(2)
+                parts = [
+                    F.linear(v, w) for v, w in zip(z.chunk(2, -1), pieces, strict=True)
+                ]
+                update = (
+                    torch.stack(parts, -1).flatten(1)
+                    if interleaved
+                    else torch.cat(parts, -1)
+                )
+            else:
+                z = F.linear(value, gate_up_a[expert].to(compute_dtype))
+                update = F.linear(z, gate_up_b[expert].to(compute_dtype))
+            pre = (
+                pre.to(accumulation_dtype) + scale * update.to(accumulation_dtype)
+            ).to(compute_dtype)
         gate, up = (pre[:, 0::2], pre[:, 1::2]) if interleaved else pre.chunk(2, -1)
         if swiglu_limit is not None:
             gate = gate.clamp(max=swiglu_limit)
@@ -49,12 +62,13 @@ def expert_computation_lora(
         h = (F.silu(gate.to(accumulation_dtype)) * up.to(accumulation_dtype)).to(
             compute_dtype
         )
-        z = F.linear(h, down_a[expert].to(compute_dtype))
-        raw = (
-            F.linear(h, down_weight[expert].to(compute_dtype)).to(accumulation_dtype)
-            + scale
-            * F.linear(z, down_b[expert].to(compute_dtype)).to(accumulation_dtype)
-        ).to(compute_dtype)
+        raw = F.linear(h, down_weight[expert].to(compute_dtype))
+        if gate_up_a is not None:
+            z = F.linear(h, down_a[expert].to(compute_dtype))
+            update = F.linear(z, down_b[0 if shared else expert].to(compute_dtype))
+            raw = (
+                raw.to(accumulation_dtype) + scale * update.to(accumulation_dtype)
+            ).to(compute_dtype)
         contribution = (
             raw.to(accumulation_dtype) * routing_weights[token, slot, None]
         ).to(compute_dtype)

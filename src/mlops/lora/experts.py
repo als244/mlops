@@ -1,4 +1,4 @@
-"""Joint gate/up and down LoRA with independent factors for every expert."""
+"""Routed expert adapters with independent or shared hidden-side factors."""
 
 import torch
 from torch import nn
@@ -10,6 +10,7 @@ from ..providers.expert_weights import (
     has_block_experts,
 )
 from ..swiglu import swiglu
+from . import shared_outer
 from .block_projection import block_projection
 from .grouped import grouped_linear
 from .routing import (
@@ -22,20 +23,42 @@ from .routing import (
 )
 
 
+def factor_shapes(gate_up, down, rank, layout):
+    """Canonical factor order. Shared gate and up A occupy separate rank slices."""
+    experts, packed, width = gate_up
+    if packed % 2 or tuple(down) != (experts, width, packed // 2) or rank <= 0:
+        raise ValueError(
+            "expected [E, 2H, D] and [E, D, H] expert weights and a positive rank"
+        )
+    if layout == "per_expert":
+        outer, rows = experts, rank
+    elif layout == "shared_outer":
+        outer, rows = 1, 2 * rank
+    else:
+        raise ValueError("factor layout must be per_expert or shared_outer")
+    return (
+        (outer, rows, width),
+        (experts, packed, rank),
+        (experts, rank, down[2]),
+        (outer, down[1], rank),
+    )
+
+
 def initialize_factors(module, gate_up, down, config):
     """Register only small factors, preserving the existing base parameters.
 
-    The base weights are ``[E, out, in]``; each factor pair follows nn.Linear
-    LoRA: ``A [E, rank, in]`` and ``B [E, out, rank]``.
+    Base weights use ``[E, out, in]``. Each shared factor keeps a singleton
+    expert axis. The two shared gate/up input projections stack along rank.
     """
+    if config.routed_experts == "none":
+        return
     options = {"device": gate_up.device, "dtype": config.factor_dtype}
-    shapes = {
-        "gate_up_a": (gate_up.shape[0], config.rank, gate_up.shape[2]),
-        "gate_up_b": (gate_up.shape[0], gate_up.shape[1], config.rank),
-        "down_a": (down.shape[0], config.rank, down.shape[2]),
-        "down_b": (down.shape[0], down.shape[1], config.rank),
-    }
-    for name, shape in shapes.items():
+    shapes = factor_shapes(
+        gate_up.shape, down.shape, config.rank, config.routed_experts
+    )
+    for name, shape in zip(
+        ("gate_up_a", "gate_up_b", "down_a", "down_b"), shapes, strict=True
+    ):
         module.register_parameter(
             "lora_" + name, nn.Parameter(torch.empty(shape, **options))
         )
@@ -91,7 +114,9 @@ def expert_lora(
     """Fused kernels with compiler-visible low-rank projections and lifetimes.
 
     Weight shapes are [E,2H,D] and [E,D,H] with factors [E,R,D], [E,2H,R],
-    [E,R,H], [E,D,R]; router_weight is [E,D]. No dense B@A update or frozen
+    [E,R,H], [E,D,R]. Shared-outer uses [1,2R,D], [E,2H,R], [E,R,H],
+    [1,D,R] with separate gate and up A projections. router_weight is
+    [E,D]. No dense B@A update or frozen
     base weight gradient is constructed.
 
     Routing and its statistics are `mlops.moe`'s: ``routing_mode`` a softmax
@@ -112,6 +137,12 @@ def expert_lora(
     With block-scaled banks, ``"auto_block_128"`` selects the same per-row,
     128-feature activation scaling as `mlops.moe`, including input gradients.
     """
+    layout_name = "shared_outer" if a13.shape[1] != b13.shape[2] else "per_expert"
+    expected = factor_shapes(gate_up.shape, down.shape, b13.shape[2], layout_name)
+    if tuple(t.shape for t in (a13, b13, a2, b2)) != expected:
+        raise ValueError(
+            f"invalid {layout_name} expert LoRA factors, expected {expected}"
+        )
     if implementation not in ("auto", "builtin", "sonicmoe"):
         raise ValueError(f"unknown expert LoRA implementation {implementation!r}")
     if swiglu_limit is not None:
@@ -212,11 +243,39 @@ def grouped_experts(
         logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
     )
     x = dispatch_rows(flat, order, slots)
-    h13 = _project(x, gate_up, gate_factors, offsets, scale, compute_precision)
+    shared = (
+        gate_factors is not None
+        and gate_factors[0].shape[1] != gate_factors[1].shape[2]
+    )
+    h13 = _project(
+        x, gate_up, None if shared else gate_factors, offsets, scale, compute_precision
+    )
+    if shared:
+        h13 = shared_outer.gate_up(
+            h13, flat, *gate_factors, offsets, order, slots, scale
+        )
     gate, up = h13.chunk(2, -1)
     activated = swiglu(gate, up, limit=swiglu_limit)
-    y = _project(activated, down, down_factors, offsets, scale, compute_precision)
+    y = _project(
+        activated,
+        down,
+        None if shared else down_factors,
+        offsets,
+        scale,
+        compute_precision,
+    )
     output = combine_rows(
         y, order, slots, weights, residual.reshape_as(flat).contiguous()
     )
+    if shared:
+        output = shared_outer.down(
+            output,
+            activated,
+            *down_factors,
+            offsets,
+            order,
+            slots,
+            scale,
+            weights=weights,
+        )
     return output.reshape_as(hidden), auxiliary, counts, probability_sum

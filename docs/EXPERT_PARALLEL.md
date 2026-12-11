@@ -7,7 +7,7 @@ loop. These modules have no planning, spilling or trainer dependency.
 | Module | Expert computation | Trainable state |
 | --- | --- | --- |
 | `QuackMoE` | Quack GEMMs, MLOps routing and MoonEP transport | Router, routed experts and optional shared expert |
-| `QuackMoELoRA` | Same Quack computation with per-expert low-rank factors | LoRA factors only |
+| `QuackMoELoRA` | Quack computation with independent or shared outer factors | LoRA factors only |
 | `TEMoE` | Transformer Engine grouped GEMMs; MoonEP transport | Router, routed experts and optional shared expert |
 | `TEMoELoRA` | Same Transformer Engine computation with low-rank factors | LoRA factors only |
 
@@ -336,11 +336,26 @@ trainable = list(layer.lora_parameters())
 ```
 
 `TEMoELoRA` takes the same arguments with a `TEMoEConfig`. Both freeze the router,
-shared expert and original routed weights. Each routed expert has a joint
-packed gate/up LoRA projection and a separate down projection. Rank must be a
-multiple of 16. BF16 factor computation and BF16/FP32 gradients are supported;
-base expert precision is configured independently. The default rank and alpha
-are both 32; scaling is alpha/rank.
+shared expert and original routed weights. By default (`routed_experts="per_expert"`) each expert has a joint
+gate/up projection and a separate down projection. Rank must be a multiple
+of 16 for active adapters. Both backends support BF16 factor computation
+with BF16 or FP32 gradients. The default rank and alpha are 32.
+
+Quack also supports `routed_experts="shared_outer"`. Its [four LoRA
+tensors](LORA.md#expert-projections) have the same logical shapes as the
+local layout. The expert dimension of gate/up B and down A is split
+over the EP group. Gate/up B rows use adjacent gate and up channels.
+MoonEP copies and reduces only these expert-indexed factors. Gate/up A
+and down B stay replicated with a leading dimension of one. Each rank
+accumulates their contributions in FP32 over the rows it computes,
+including any borrowed experts.
+
+For standalone training call `layer.synchronize_replicated_gradients()`
+once after accumulating all microbatches and before updating weights.
+For portable layers the caller initializes the replicas consistently and
+reduces their gradients once. LocalMotion handles this automatically.
+Quack's `routed_experts="none"` keeps the routed bank frozen without
+allocating LoRA factors, for training other parts of the model.
 
 Quack LoRA accepts `QuackMoEConfig(swiglu_limit=10.0, ...)` for models with
 clamped SwiGLU. The default `None` leaves it unclamped. A positive finite limit

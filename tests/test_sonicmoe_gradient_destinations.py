@@ -234,3 +234,41 @@ def test_product_uses_same_prior_and_output_with_opmath_epilogue(
     assert keywords["alpha"] == 1.75 and keywords["beta"] == 1.0
     assert not keywords["add_to_output"]
     assert keywords["concat_layout"] == ("out,C" if canonical else None)
+
+
+@pytest.mark.parametrize("direction", ["up", "down"])
+@pytest.mark.parametrize("shared", [True, False])
+def test_only_per_expert_rank_products_use_grouped_gradient_destinations(
+    direction, shared
+):
+    from types import SimpleNamespace
+
+    from mlops.operator_metadata.gradients import sonicmoe_gradient_accumulation
+
+    args, (da, db) = arguments(direction)
+    if shared:
+        if direction == "up":
+            da = da[:2].reshape(1, -1, da.shape[-1])
+        else:
+            db = db[:1]
+    outputs = (None, None, da, db) if direction == "up" else (None, None, da, db, None)
+    context = SimpleNamespace(
+        producer=SimpleNamespace(args=args, meta={"val": outputs}),
+        destinations=tuple(
+            SimpleNamespace(
+                output_index=i,
+                operations=(),
+                destination=SimpleNamespace(meta={"val": w}),
+            )
+            for i, w in enumerate((da, db), 2)
+        ),
+        fuse_narrow_gradient_accumulation=False,
+    )
+    rule = next(
+        r for r in sonicmoe_gradient_accumulation() if f"_{direction}_bwd" in r.target
+    )
+    selection = rule.resolve(context)
+    if shared:
+        assert selection is None
+    else:
+        assert selection.output_indices == (2, 3)

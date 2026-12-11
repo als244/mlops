@@ -16,25 +16,34 @@ class ProjectionBank(_Bank):
         super().__init__(
             config, rank, group, out_features, in_features, device, trainable=False
         )
-        self.factors = FactorBank(
-            config, lora, rank, group, out_features, in_features, device
+        self.factors = (
+            None
+            if lora.routed_experts == "none"
+            else FactorBank(
+                config, lora, rank, group, out_features, in_features, device
+            )
         )
 
     def publish(self, weights):
         self.weight_state.publish(weights[0])
-        self.factors.publish(weights[1:])
+        if self.factors is not None:
+            self.factors.publish(weights[1:])
 
     def prepare_grad_scratch(self):
-        self.factors.prepare_grad_scratch()
+        if self.factors is not None:
+            self.factors.prepare_grad_scratch()
 
     def reduce(self, plan, ctx):
-        self.factors.reduce(plan, ctx)
+        if self.factors is not None:
+            self.factors.reduce(plan, ctx)
 
     def grad_result(self, weights):
-        return self.factors.grad_result()
+        return [] if self.factors is None else self.factors.grad_result()
 
     def external_tensors(self):
-        return [*super().external_tensors(), *self.factors.external_tensors()]
+        return super().external_tensors() + (
+            [] if self.factors is None else self.factors.external_tensors()
+        )
 
 
 class LoRARuntime(_Runtime):
@@ -49,6 +58,10 @@ class LoRARuntime(_Runtime):
         super().__init__(config, group, device, buffer)
 
     def _make_math(self):
+        if self.lora.routed_experts != "per_expert":
+            from .shared_outer import SharedOuterExperts
+
+            return SharedOuterExperts(self.chunk_cfg, self.lora, self.banks)
         if self.cfg.compute_precision == "fp8_block":
             from .block_math import BlockLoRAExperts
 
@@ -73,7 +86,8 @@ class LoRARuntime(_Runtime):
         with streams.range(f"{phase}.{chunk.index}.prefetch", communication=True):
             for bank in self.banks:
                 bank.weight_state.prefetch_slots(chunk.slots)
-                bank.factors.prefetch_slots(chunk.slots)
+                if bank.factors is not None:
+                    bank.factors.prefetch_slots(chunk.slots)
             chunk.ready = streams.comm.record_event()
 
     def _shared_math(self):

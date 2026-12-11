@@ -165,10 +165,19 @@ def _select_accumulating_outputs(
     if context.producer.args[-1]:
         return None
 
+    # Shared outer factors use dense reductions and paired B gradients.
+    # The accumulating kernel only accepts ordinary grouped products.
+    outputs = context.producer.meta["val"]
+    da, db = outputs[2:4]
+    if (
+        da is not None
+        and db is not None
+        and (da.shape[0] != db.shape[0] or da.shape[1] != db.shape[2])
+    ):
+        return None
     output_indices = []
     gradient_scales = []
     canonical_up_b = False
-    outputs = context.producer.meta["val"]
     for candidate in context.destinations:
         raw_gradient = outputs[candidate.output_index]
         buffer = candidate.destination.meta["val"]

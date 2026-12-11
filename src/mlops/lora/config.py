@@ -12,7 +12,14 @@ class LoRAConfig:
     alpha: float = 32.0
     factor_dtype: torch.dtype = torch.float32
 
+    routed_experts: str = "per_expert"
+    split_projections: bool = False
+
     def __post_init__(self):
+        if type(self.split_projections) is not bool:
+            raise TypeError("split_projections must be boolean")
+        if self.routed_experts not in ("per_expert", "shared_outer", "none"):
+            raise ValueError("routed_experts must be per_expert, shared_outer or none")
         if type(self.rank) is not int or self.rank <= 0:
             raise ValueError("rank must be a positive integer")
         if not math.isfinite(self.alpha) or self.alpha <= 0:

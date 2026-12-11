@@ -73,7 +73,20 @@ if triton is not None:
         order=None,
         TOP_K: tl.constexpr = 1,
         ORDER_STRIDE: tl.constexpr = 1,
+        PAIR: tl.constexpr = False,
+        INPUT_BRANCH: tl.constexpr = 0,
+        WEIGHT_BRANCH: tl.constexpr = 0,
+        OUTPUT_BRANCH: tl.constexpr = 0,
+        base=None,
+        SCALE: tl.constexpr = 1.0,
     ):
+        if PAIR:
+            branch = tl.program_id(2)
+            a_ptr += branch * INPUT_BRANCH
+            b_ptr += branch * WEIGHT_BRANCH
+            c_ptr += branch * OUTPUT_BRANCH
+            if base is not None:
+                base += branch * OUTPUT_BRANCH
         program_m = tl.program_id(0)
         program_n = tl.program_id(1)
         total_tiles = tl.load(tile_prefix_ptr + experts)
@@ -120,11 +133,14 @@ if triton is not None:
                 other=0.0,
             )
             accumulator = tl.dot(a, b, accumulator, input_precision=FP32_PRECISION)
-        tl.store(
-            c_ptr + rows[:, None] * stride_cm + columns[None, :] * stride_cn,
-            accumulator.to(c_ptr.dtype.element_ty),
-            mask=row_mask[:, None] & column_mask[None, :],
-        )
+        offset = rows[:, None] * stride_cm + columns[None, :] * stride_cn
+        mask = row_mask[:, None] & column_mask[None, :]
+        result = accumulator.to(c_ptr.dtype.element_ty)
+        if SCALE != 1.0:
+            result = (result * SCALE).to(c_ptr.dtype.element_ty)
+        if base is not None:
+            result = result + tl.load(base + offset, mask, other=0)
+        tl.store(c_ptr + offset, result, mask=mask)
 
     @triton.jit
     def _grouped_wgrad_kernel(
@@ -281,14 +297,27 @@ def grouped_mm_dgrad(grad, weight, offsets):
 
 
 def grouped_mm_wgrad(
-    x, grad, offsets, weight_shape, dtype=None, *, order=None, top_k=1, destination=None
+    x,
+    grad,
+    offsets,
+    weight_shape,
+    dtype=None,
+    *,
+    order=None,
+    top_k=1,
+    destination=None,
+    out=None,
 ):
     """Each expert's ``grad.T @ x`` over its rows -- the ``[experts, out, in]``
     weight gradient of :func:`grouped_mm_forward` -- summed at fp32 and
     returned at ``dtype``, ``x``'s when ``None``. The optional order maps
     each gradient row to its input token row as in grouped_mm_forward.
+    A destination accumulates into existing gradients. An out view receives
+    the fresh product, including when it is a strided slice of a packed bank.
     """
-    output = destination
+    if destination is not None and out is not None:
+        raise ValueError("specify either destination or out")
+    output = destination if out is None else out
     if output is None:
         output = x.new_empty(weight_shape, dtype=dtype or x.dtype)
     if triton is not None and x.is_cuda:
@@ -348,3 +377,108 @@ def grouped_mm_wgrad(
         else:
             output[expert].add_(product)
     return output
+
+
+def paired_mm(
+    x,
+    weight,
+    offsets,
+    *,
+    dgrad=False,
+    interleaved=False,
+    order=None,
+    top_k=1,
+    base=None,
+    scale=1.0,
+):
+    """Two independent rank projections in one launch, optionally adding a base.
+
+    The token features are [gate | up]. Expert rows in weight and the full
+    projection are either [gate | up] or [gate0, up0, ...] (Sonic/Quack).
+    A gather reads the projected tokens without duplicating them for top-k.
+    """
+    experts, width, rank = weight.shape
+    rows = x.shape[0] if order is None else order.numel()
+    half = width // 2
+    if triton is None or not x.is_cuda:
+        if order is not None:
+            x = x.index_select(0, order // top_k)
+        values = []
+        for i in range(2):
+            idx = slice(i, None, 2) if interleaved else slice(i * half, (i + 1) * half)
+            features = x[:, idx] if dgrad else x[:, i * rank : (i + 1) * rank]
+            values.append(_native_torch(features, weight[:, idx], offsets, dgrad))
+        if interleaved and not dgrad:
+            result = torch.stack(values, -1).flatten(1)
+        else:
+            result = torch.cat(values, -1)
+        return result * scale if base is None else base + result * scale
+
+    # Each branch is an ordinary grouped product with its own start/strides.
+    first = weight[:, ::2] if interleaved else weight[:, :half]
+    rhs = first if dgrad else first.mT
+    _, reduction, columns = rhs.shape
+    out = x.new_empty((rows, 2 * columns))
+    if base is not None and (base.shape != out.shape or not base.is_contiguous()):
+        raise ValueError("paired projection requires a matching contiguous base")
+    step = 2 if interleaved else 1
+    start = 1 if interleaved else half
+    bm, bn, bk, warps, stages = _tiles(
+        max(1, rows // experts), columns, reduction, x.dtype, x.device
+    )
+    prefix = _tile_prefix(offsets, bm)
+    _grouped_mm_kernel[(triton.cdiv(rows, bm) + experts, triton.cdiv(columns, bn), 2)](
+        x,
+        rhs,
+        out,
+        offsets,
+        prefix,
+        columns,
+        reduction,
+        experts,
+        x.stride(0),
+        x.stride(1) * (step if dgrad else 1),
+        *rhs.stride(),
+        out.stride(0),
+        1 if dgrad else step,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        FP32_PRECISION="ieee"
+        if torch.get_float32_matmul_precision() == "highest"
+        else "tf32",
+        order=order,
+        TOP_K=top_k,
+        ORDER_STRIDE=1 if order is None else order.stride(0),
+        PAIR=True,
+        INPUT_BRANCH=(start if dgrad else rank) * x.stride(1),
+        WEIGHT_BRANCH=start * weight.stride(1),
+        OUTPUT_BRANCH=rank if dgrad else start,
+        base=base,
+        SCALE=scale,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+def paired_wgrad(
+    z, grad, offsets, out, *, interleaved=False, order=None, top_k=1, accumulate=False
+):
+    """Write the two grouped B gradients into disjoint views of one bank."""
+    half = out.shape[1] // 2
+    for i, low in enumerate(z.chunk(2, dim=-1)):
+        idx = slice(i, None, 2) if interleaved else slice(i * half, (i + 1) * half)
+        dst = out[:, idx]
+        grouped_mm_wgrad(
+            low,
+            grad[:, idx],
+            offsets,
+            dst.shape,
+            out.dtype,
+            order=order,
+            top_k=top_k,
+            destination=dst if accumulate else None,
+            out=None if accumulate else dst,
+        )
+    return out

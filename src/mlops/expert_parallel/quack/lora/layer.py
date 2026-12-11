@@ -1,4 +1,4 @@
-"""Frozen QuackMoE base with independent joint gate/up and down LoRA factors."""
+"""Frozen QuackMoE base with sharded or shared-outer adapters."""
 
 import torch
 
@@ -18,6 +18,8 @@ class QuackMoELoRA(QuackMoE):
         for parameter in self.parameters():
             parameter.requires_grad_(False)
         for prefix, bank in zip(("gate_up", "down"), _runtime(self._handle).banks):
+            if bank.factors is None:
+                continue
             bank.factors.initialize()
             for suffix, value in zip(("a", "b"), bank.factors.parameter_data):
                 if config.share_expert_banks:
@@ -27,6 +29,8 @@ class QuackMoELoRA(QuackMoE):
                     compute_parameter(value, self.lora_config.gradient_dtype),
                 )
         self._spec = signature(config_signature(self.config), self.lora_config)
+        if self.lora_config.routed_experts == "shared_outer":
+            self.synchronize_replicated_parameters()
 
     @classmethod
     def from_resource(cls, config, name, *, lora=None, device="meta"):
@@ -47,7 +51,17 @@ class QuackMoELoRA(QuackMoE):
 
         return LoRARuntime(config, self.lora_config, group, device, buffer)
 
+    def replicated_parameters(self):
+        yield from super().replicated_parameters()
+        if self.lora_config.routed_experts == "shared_outer" and hasattr(
+            self, "lora_gate_up_a"
+        ):
+            yield self.lora_gate_up_a
+            yield self.lora_down_b
+
     def lora_parameters(self):
+        if self.lora_config.routed_experts == "none":
+            return
         for name in ("lora_gate_up_a", "lora_gate_up_b", "lora_down_a", "lora_down_b"):
             yield getattr(self, name)
 
@@ -78,7 +92,19 @@ class QuackMoELoRA(QuackMoE):
         return y
 
     def synchronize_replicated_gradients(self):
-        """Frozen replicated weights have no parameter gradients to reduce."""
+        """Standalone use only. LocalMotion reduces these like other replicas."""
+        if self.lora_config.routed_experts == "shared_outer":
+            if self._portable:
+                raise RuntimeError("portable gradients are reduced by their owner")
+            import torch.distributed as dist
+
+            for p in (self.lora_gate_up_a, self.lora_down_b):
+                if p.grad is None:
+                    p.grad = torch.zeros_like(
+                        p._data if hasattr(p, "_data") else p,
+                        dtype=self.lora_config.gradient_dtype,
+                    )
+                dist.all_reduce(p.grad, group=self.ep_group)
 
     def compute_state_report(self):
         return {
@@ -91,6 +117,7 @@ class QuackMoELoRA(QuackMoE):
             else 1,
             "lora_rank": self.lora_config.rank,
             "lora_scale": self.lora_config.scale,
+            "routed_experts": self.lora_config.routed_experts,
             "lora_gradient_dtype": str(self.lora_config.gradient_dtype),
             "frozen_base_gradients": False,
             "gpu_fp32_master_bytes": 0,

@@ -18,9 +18,25 @@ class FactorBank:
 
         self.cfg, self.lora, self.rank, self.device = config, lora, rank, device
         self.out_features, self.in_features = out_features, in_features
-        self.shapes = ((lora.rank, in_features), (out_features, lora.rank))
-        self.a_elements = lora.rank * in_features
-        self.elements = self.a_elements + out_features * lora.rank
+        # Only the expert-indexed half travels via MoonEP. The outer factor
+        # and its gradient are ordinary replicated parameters on this rank.
+        self.outer_index = None
+        self.outer = None
+        self.outer_grad = None
+        self.shapes = [(lora.rank, in_features), (out_features, lora.rank)]
+        if lora.routed_experts == "shared_outer":
+            up = (out_features, in_features) == (
+                2 * config.expert_hidden_dim,
+                config.feature_dim,
+            )
+            self.outer_index = 0 if up else 1
+            shape = (2 * lora.rank, in_features) if up else (out_features, lora.rank)
+            self.outer = torch.empty(
+                (1, *shape), device=device, dtype=lora.compute_dtype
+            )
+            self.shapes[self.outer_index] = (0, 0)
+        self.a_elements = self.shapes[0][0] * self.shapes[0][1]
+        self.elements = self.a_elements + self.shapes[1][0] * self.shapes[1][1]
         self.q = q = config.local_experts
         gran = int(get_vmm_granularity())
         pitch = packed_pitch(
@@ -61,14 +77,17 @@ class FactorBank:
         self.home = None
         self.grad_views = None
 
-    def _views(self, value):
+    def _views(self, value, *, gradient=False):
         flat = value.view(value.shape[0], -1)
-        return (
+        result = [
             flat[:, : self.a_elements].view(flat.shape[0], *self.shapes[0]),
             flat[:, self.a_elements : self.elements].view(
                 flat.shape[0], *self.shapes[1]
             ),
-        )
+        ]
+        if self.outer_index is not None:
+            result[self.outer_index] = self.outer_grad if gradient else self.outer
+        return tuple(result)
 
     @torch.no_grad()
     def initialize(self):
@@ -113,7 +132,12 @@ class FactorBank:
         self.home = torch.zeros(
             self.grad_shape, device=self.device, dtype=torch.float32
         )
-        self.grad_views = (self._views(self.home), self._views(self.local_replica))
+        if self.outer is not None:
+            self.outer_grad = torch.empty_like(self.outer, dtype=torch.float32)
+        self.grad_views = (
+            self._views(self.home, gradient=True),
+            self._views(self.local_replica, gradient=True),
+        )
 
     def reduce(self, plan, ctx):
         launch_grad_reduce(
@@ -137,10 +161,12 @@ class FactorBank:
                 copy=True,
                 memory_format=torch.contiguous_format,
             )
-            for v in self._views(self.home)
+            for v in self._views(self.home, gradient=True)
         ]
-        self.home = self.grad_views = None
+        self.home = self.grad_views = self.outer_grad = None
         return result
 
     def external_tensors(self):
-        return [self.remote, self.replica_owner]
+        return [self.remote, self.replica_owner] + (
+            [] if self.outer is None else [self.outer]
+        )

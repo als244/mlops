@@ -93,8 +93,13 @@ def _run(
     lengths=None,
     swiglu_limit=None,
     rank=RANK,
+    shared_outer=False,
 ):
     primals = _inputs(seed, train_base=train_base, expert_width=expert_width, rank=rank)
+    if shared_outer:
+        a = primals[5][:2].detach().reshape(1, 2 * rank, WIDTH).requires_grad_()
+        b = primals[8][:1].detach().requires_grad_()
+        primals = (*primals[:5], a, *primals[6:8], b)
     with weight_gradients_at(grad_dtype):
         output, aux, counts, probability_sum = expert_lora(
             *primals,
@@ -221,9 +226,12 @@ def test_a_frozen_base_gets_no_weight_gradient_kernel(monkeypatch):
         # A varlen-K GEMM into a base-weight-shaped output is the base's
         # weight gradient; the factors' gradients are varlen-K GEMMs too.
         out = kwargs.get("out")
-        if kwargs.get("cu_seqlens_k") is not None and out is not None:
-            if tuple(out.shape) in base_shapes or tuple(out.mT.shape) in base_shapes:
-                calls.append("weight gradient")
+        if (
+            kwargs.get("cu_seqlens_k") is not None
+            and out is not None
+            and (tuple(out.shape) in base_shapes or tuple(out.mT.shape) in base_shapes)
+        ):
+            calls.append("weight gradient")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(gemm_interface, "gemm", counting)
@@ -487,3 +495,20 @@ def test_block_fp8_lora_rank_forward_backward(rank):
 
     for value, reference in zip(run("sonicmoe"), run("builtin"), strict=True):
         _assert_close(value, reference, **FP8_BOUNDS)
+
+
+@pytest.mark.gpu
+@hopper
+@pytest.mark.parametrize("rank", [4, 16, 32])
+@pytest.mark.parametrize("grad_dtype", [None, torch.float32])
+def test_shared_outer_sonicmoe(rank, grad_dtype):
+    options = {
+        "train_base": False,
+        "rank": rank,
+        "grad_dtype": grad_dtype,
+        "shared_outer": True,
+    }
+    actual = _run("sonicmoe", 9, "topk_then_softmax", **options)
+    expected = _run("builtin", 9, "topk_then_softmax", **options)
+    for value, reference in zip(actual, expected, strict=True):
+        _assert_close(value, reference, fp32=2e-2)

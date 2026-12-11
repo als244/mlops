@@ -243,13 +243,15 @@ def _combine(
     order: torch.Tensor,
     slots: torch.Tensor,
     weights: torch.Tensor,
-    residual: torch.Tensor,
+    residual: torch.Tensor | None,
 ) -> torch.Tensor:
     return combine(y, slots, weights, residual)
 
 
 @_combine.register_fake
 def _combine_fake(y, order, slots, weights, residual):
+    if residual is None:
+        return y.new_empty((slots.shape[0], y.shape[1]))
     return torch.empty_like(residual)
 
 
@@ -276,7 +278,7 @@ def _combine_context(ctx, inputs, output):
 
 def _combine_autograd(ctx, grad):
     dy, dp = _combine_backward(grad, *ctx.saved_tensors)
-    return dy, None, None, dp, grad
+    return dy, None, None, dp, grad if ctx.needs_input_grad[4] else None
 
 
 _combine.register_autograd(_combine_autograd, setup_context=_combine_context)
@@ -330,7 +332,7 @@ def dispatch_rows(x, order, slots):
     return _dispatch(x, order, slots)
 
 
-def combine_rows(y, order, slots, weights, residual):
+def combine_rows(y, order, slots, weights, residual=None):
     return _combine(y, order, slots, weights, residual)
 
 

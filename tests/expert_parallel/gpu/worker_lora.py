@@ -53,8 +53,10 @@ def reference(layer, x, ids, p, dy, *, internal_router=False):
             .reshape(w.shape)
         )
     base = [gather(w) for w in base]
+    replicated = (0, 3) if layer.lora_config.routed_experts == "shared_outer" else ()
     factors = [
-        gather(plain(w)).float().requires_grad_() for w in layer.lora_parameters()
+        (plain(w) if i in replicated else gather(plain(w))).float().requires_grad_()
+        for i, w in enumerate(layer.lora_parameters())
     ]
     value = x.detach().clone().requires_grad_()
     probabilities = p.detach().clone().requires_grad_()
@@ -95,7 +97,8 @@ def reference(layer, x, ids, p, dy, *, internal_router=False):
     rank = dist.get_rank()
     for index in range(start, len(gradients)):
         dist.all_reduce(gradients[index])
-        gradients[index] = gradients[index][rank * q : (rank + 1) * q]
+        if index - start not in replicated:
+            gradients[index] = gradients[index][rank * q : (rank + 1) * q]
     return out, gradients
 
 
@@ -124,6 +127,11 @@ def main():
     p.add_argument("--experts", type=int, default=8)
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--rank", type=int, default=32)
+    p.add_argument(
+        "--routed-experts",
+        choices=["per_expert", "shared_outer", "none"],
+        default="per_expert",
+    )
     p.add_argument("--alpha", type=float, default=32)
     p.add_argument("--swiglu-limit", type=float)
     p.add_argument("--gradient-dtype", choices=["fp32", "bf16"], default="fp32")
@@ -186,6 +194,7 @@ def main():
     )
     lora = LoRAConfig(
         rank=args.rank,
+        routed_experts=args.routed_experts,
         alpha=args.alpha,
         gradient_dtype=torch.float32
         if args.gradient_dtype == "fp32"
@@ -211,9 +220,21 @@ def main():
         not hasattr(bank, "_replica_grad_owner")
         for bank in _runtime(layer._handle).banks
     )
-    assert sum(
-        w.numel() for w in layer.lora_parameters()
-    ) == config.local_experts * args.rank * (2 * args.dim + 3 * args.hidden)
+    shared_outer = args.routed_experts == "shared_outer"
+    expected_size = args.rank * (
+        3 * config.local_experts * args.hidden
+        + (3 if shared_outer else 2 * config.local_experts) * args.dim
+    )
+    frozen_bank = args.routed_experts == "none"
+    if frozen_bank:
+        expected_size = 0
+    assert sum(w.numel() for w in layer.lora_parameters()) == expected_size
+
+    def sync(gradients):
+        if shared_outer:
+            for i in (2, 5):
+                dist.all_reduce(gradients[i])
+
     args.outdir.mkdir(parents=True, exist_ok=True)
     (args.outdir / f"rank{rank}-config.json").write_text(
         json.dumps(
@@ -250,11 +271,13 @@ def main():
             if args.execution == "both"
             else (args.execution == "compile",)
         )
-        for nonzero_b in (False, True):
+        for nonzero_b in (False,) if frozen_bank else (False, True):
             with torch.no_grad():
-                for parameter in (layer.lora_gate_up_b, layer.lora_down_b):
+                for parameter in list(layer.lora_parameters())[1::2]:
                     target = getattr(parameter, "_data", parameter)
                     target.normal_(0, 0.015) if nonzero_b else target.zero_()
+                    if shared_outer and parameter is layer.lora_down_b:
+                        dist.broadcast(target, src=0)
             for skewed in (False, True):
                 x = torch.randn(
                     args.tokens,
@@ -318,6 +341,7 @@ def main():
                     gradients = torch.autograd.grad(
                         output, (x, probabilities, *layer.lora_parameters()), dy
                     )
+                    sync(gradients)
                     names = ("dx", "dp", "gate_up_a", "gate_up_b", "down_a", "down_b")
                     errors = {
                         "output": error(output, expected),
@@ -335,7 +359,9 @@ def main():
                         for p in layer.parameters()
                         if not p.requires_grad
                     )
-                    assert len([p for p in layer.parameters() if p.requires_grad]) == 4
+                    assert len([p for p in layer.parameters() if p.requires_grad]) == (
+                        0 if frozen_bank else 4
+                    )
                     assert all(
                         g.dtype == layer.lora_config.gradient_dtype
                         for g in gradients[2:]
@@ -392,6 +418,7 @@ def main():
             gradients = torch.autograd.grad(
                 output, (x, probabilities, *layer.lora_parameters()), dy
             )
+            sync(gradients)
             errors = {
                 "output": error(output, expected),
                 **{
@@ -436,6 +463,10 @@ def main():
             probabilities.grad,
             *(w.grad for w in layer.lora_parameters()),
         )
+        if shared_outer and not args.portable:
+            layer.synchronize_replicated_gradients()
+        else:
+            sync(gradients)
         errors = {
             n: error(a, 2 * b) for n, a, b in zip(names, gradients, expected_gradients)
         }

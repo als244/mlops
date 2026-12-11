@@ -59,13 +59,33 @@ replacement preserving the architecture's call signature. It must not modify
 base parameters during construction. This keeps architecture choices out of
 generic conversion and execution code.
 
-Local grouped expert LoRA uses independent factors per expert, a joint gate/up
-input factor and a separate down pair. For E experts, width D, hidden width H
-and rank R, it adds `E * R * (2D + 3H)` parameters to `3E*D*H` base parameters.
-The GPU implementation groups expert GEMMs; it neither launches a Python GEMM
-loop per expert nor reconstructs full expert weights. Frozen base projections
-compute input gradients but omit weight-gradient GEMMs and outputs. Routing,
-activation and factor gradients remain necessary.
+Choose the expert layout with `LoRAConfig(routed_experts=...)`.
+For E experts, model width D, intermediate width H and rank R, each
+adapted bank stores four tensors in this order.
+
+| Mode | Gate/up A | Gate/up B | Down A | Down B | Trainable scalars |
+| --- | --- | --- | --- | --- | ---: |
+| `per_expert` (default) | `[E,R,D]` | `[E,2H,R]` | `[E,R,H]` | `[E,D,R]` | `E R (2D + 3H)` |
+| `shared_outer` | `[1,2R,D]` | `[E,2H,R]` | `[E,R,H]` | `[1,D,R]` | `3R (D + EH)` |
+
+Use `mlops.lora.experts.factor_shapes` to allocate the factors. The
+`expert_lora` call infers the layout from those shapes and validates
+the full set. With `none` the model skips adapter registration and calls
+the base MoE directly. All three modes leave the choice of which dense
+modules to adapt to the caller.
+
+The shared layout packs two independent input projections in gate/up A.
+The builtin and SonicMoE paths compute these once per token. A paired
+grouped GEMM applies each selected expert's B matrices. For down, the
+route-weighted sum of rank vectors precedes the common B projection,
+avoiding a second `[tokens × top_k, D]` adapter output. Backward sums
+cotangents over all routes for the common factors. The frozen base still
+provides input gradients.
+
+For dense layers that pack several projections, a module can declare
+`lora_splits` as its output widths. With `split_projections=True` the
+module packs an independent A per part and applies only the matching B
+rows. The default retains the original single input projection.
 
 Both compositions form the router's logits through `mlops.kernels.router`,
 as every `moe` implementation does: operands at the activation's dtype, fp32
@@ -79,7 +99,7 @@ expert's SwiGLU as `mlops.moe`'s does (see [OPS.md](OPS.md#moe)). With zero
 `expert_lora(..., implementation=)` takes the SonicMoE path
 (`providers/sonicmoe/lora.py`) where it applies -- a Hopper or Blackwell GPU
 with the `quack` and `sonicmoe` extras -- and the builtin grouped GEMMs
-elsewhere; `"builtin"` or `"sonicmoe"` force one. On the SonicMoE path the
+elsewhere; `"builtin"` or `"sonicmoe"` force one. On the default per-expert SonicMoE path the
 routed rows are never materialized: the GEMMs gather them from the token rows
 and SonicMoE's router kernels sum them back, the up projection adds the LoRA
 term before SwiGLU inside Quack's gated GEMM, the down projection adds its

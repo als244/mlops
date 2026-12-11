@@ -23,8 +23,14 @@ class LoRAConfig:
     gradient_dtype: torch.dtype = torch.float32
     initialization_dtype: torch.dtype = torch.float32
 
+    routed_experts: str = "per_expert"
+
     def __post_init__(self):
-        if type(self.rank) is not int or self.rank < 16 or self.rank % 16:
+        if self.routed_experts not in ("per_expert", "shared_outer", "none"):
+            raise ValueError("invalid routed expert LoRA layout")
+        if type(self.rank) is not int or self.rank <= 0:
+            raise ValueError("LoRA rank must be a positive integer")
+        if self.routed_experts != "none" and self.rank % 16:
             raise ValueError("LoRA rank must be a positive multiple of 16")
         if not math.isfinite(self.alpha) or self.alpha <= 0:
             raise ValueError("LoRA alpha must be finite and positive")
@@ -43,8 +49,11 @@ class LoRAConfig:
 
 
 def signature(base_spec, lora):
+    values = asdict(lora)
+    if lora.routed_experts == "per_expert":
+        values.pop("routed_experts")  # Keep existing resource signatures valid.
     return json.dumps(
-        {"abi": 1, "base": base_spec, "lora": asdict(lora)}, sort_keys=True, default=str
+        {"abi": 1, "base": base_spec, "lora": values}, sort_keys=True, default=str
     )
 
 

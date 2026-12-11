@@ -51,6 +51,8 @@ from mlops.kernels.quack_moe.swiglu_rows import routed_swiglu_rows_backward
 from ...dispatch.context import weight_gradient_dtype
 from ...dispatch.costs import flop_formula
 from ...dispatch.registry import SupportResult
+from ...kernels.moe_dispatch import combine, dispatch_backward
+from ...kernels.moe_grouped_gemm import paired_mm, paired_wgrad
 from ...lora.routing import routing, routing_logits, statistics
 from . import bf16, fp8
 from .moe import CAPABILITIES, ROW_ALIGNMENT, available, kernels, routing_metadata
@@ -210,8 +212,14 @@ def _up_forward(
     from quack.gemm_interface import gemm_act
 
     kernels()
-    z = _low(x, a13, offsets, gather)
-    c = _low(z, b13, offsets)
+    if a13.shape[1] == 2 * b13.shape[2]:
+        # Separate gate/up A matrices shared by every expert. Only B needs
+        # the expert permutation. Save the rank features once per token.
+        z = x @ a13[0].T
+        c = paired_mm(z, b13, offsets, order=gather, interleaved=True)
+    else:
+        z = _low(x, a13, offsets, gather)
+        c = _low(z, b13, offsets)
     if weight_components:
         h, a = fp8.lora_up_projection(
             x,
@@ -276,7 +284,9 @@ def _up_fake(
     return (
         x.new_empty((rows, 2 * width)),
         x.new_empty((rows, width)),
-        x.new_empty((rows, a13.shape[1])),
+        x.new_empty(
+            (x.shape[0] if a13.shape[1] == 2 * b13.shape[2] else rows, a13.shape[1])
+        ),
     )
 
 
@@ -356,7 +366,14 @@ def _up_backward_impl(
     functional = kernels()
     dh = grad_h.contiguous()
     rows, width = dh.shape[0], x.shape[1]
-    dz = None if b13 is None else _through(dh, b13, offsets)
+    shared = a_shape[1] == 2 * b_shape[2]
+    dz = None
+    if b13 is not None:
+        if shared:
+            per_route = paired_mm(dh, b13, offsets, dgrad=True, interleaved=True)
+            dz = dispatch_backward(per_route, reverse.view(-1, top_k))
+        else:
+            dz = _through(dh, b13, offsets)
     dx = None
     if gate_up is not None:
         if weight_components:
@@ -374,7 +391,7 @@ def _up_backward_impl(
                 is_glu_activation=True,
                 concat_layout=True,
             )
-        if a13 is not None:
+        if a13 is not None and not shared:
             _accumulate_through(dz, a13, expanded, offsets)
         dx = torch.empty_like(x)
         functional.backward._token_broadcast_backward(
@@ -386,6 +403,8 @@ def _up_backward_impl(
             H=width,
             is_varlen_K=False,
         )
+        if shared:
+            dx.addmm_(dz, a13[0])
     dtype = x.dtype if grad_dtype is None else grad_dtype
     dw = None
     if weight_shape[0] > 0:
@@ -403,7 +422,17 @@ def _up_backward_impl(
             transpose=True,
         )
     da13 = db13 = None
-    if z is not None:
+    if z is not None and shared:
+        da13 = torch.mm(dz.T, x, out_dtype=dtype).unsqueeze(0)
+        db13 = paired_wgrad(
+            z,
+            dh,
+            offsets,
+            _empty(b_shape, dtype, x.device),
+            interleaved=True,
+            order=gather,
+        )
+    elif z is not None:
         da13 = _parameter_product(
             gradient_outputs,
             2,
@@ -568,12 +597,26 @@ def _down_forward(
 
     functional = kernels()
     z = _low(a, a2, offsets)
-    c = _low(z, b2, offsets)
-    if weight_components:
-        y = fp8.lora_down_projection(a, _weight(weight_components, down), c, offsets)
+    shared = b2.shape[0] != a2.shape[0]
+    if shared:
+        # B is linear and acts on every route identically. Reduce at rank r
+        # and project once per token, saving the reduced rows for dB.
+        slots = reverse.view(-1, top_k)
+        z = combine(z, slots, scores.view_as(slots))
+        y = (
+            fp8.project_down(a, _weight(weight_components, down), offsets)
+            if weight_components
+            else _low(a, down, offsets)
+        )
     else:
-        y = torch.empty(a.shape[0], down.shape[1], dtype=a.dtype, device=a.device)
-        gemm_add(a, down.transpose(1, 2), c, out=y, cu_seqlens_m=offsets)
+        c = _low(z, b2, offsets)
+        if weight_components:
+            y = fp8.lora_down_projection(
+                a, _weight(weight_components, down), c, offsets
+            )
+        else:
+            y = torch.empty(a.shape[0], down.shape[1], dtype=a.dtype, device=a.device)
+            gemm_add(a, down.transpose(1, 2), c, out=y, cu_seqlens_m=offsets)
     combined = torch.empty_like(residual)
     functional.forward._router_forward(
         y=y,
@@ -585,6 +628,8 @@ def _down_forward(
         H=residual.shape[1],
         is_varlen_K=False,
     )
+    if shared:
+        combined.addmm_(z, b2[0].T)
     return combined + residual, z
 
 
@@ -609,7 +654,9 @@ def _down_fake(
     swiglu_limit,
     weight_components,
 ):
-    return torch.empty_like(residual), a.new_empty((a.shape[0], a2.shape[1]))
+    return torch.empty_like(residual), a.new_empty(
+        (residual.shape[0] if b2.shape[0] != a2.shape[0] else a.shape[0], a2.shape[1])
+    )
 
 
 @torch.library.custom_op(
@@ -706,7 +753,12 @@ def _down_backward_impl(
     else:
         r = torch.empty(rows, width, dtype=grad_flat.dtype, device=grad_flat.device)
         gemm(grad_flat, down, out=r, cu_seqlens_m=offsets, A_idx=gather)
-    dz = _through(grad_flat, b2, offsets, gather)
+    shared = b_shape[0] != a_shape[0]
+    dz = (
+        (grad_flat @ b2[0]).index_select(0, gather)
+        if shared
+        else _through(grad_flat, b2, offsets, gather)
+    )
     _accumulate_through(dz, a2, r, offsets)
     score_rows = scores[scatter.long()].contiguous()
     ds, dh, a_prime = routed_swiglu_rows_backward(
@@ -744,6 +796,9 @@ def _down_backward_impl(
             a_prime,
             offsets,
         )
+        if shared:
+            db2 = torch.mm(grad_flat.T, z, out_dtype=dtype).unsqueeze(0)
+            return dh, dw, da2, db2, dscores
         db2 = _parameter_product(
             gradient_outputs,
             3,
@@ -885,10 +940,12 @@ fp8.register_container_dispatch(
 @flop_formula(_up_forward)
 def _up_flops(x, gather, reverse, gate_up, a13, b13, *_rest, out_val=None, **_kwargs):
     rows, packed, width = gather.shape[0], gate_up.shape[1], gate_up.shape[2]
-    rank = a13.shape[1]
+    rank = b13.shape[2]
+    token_rows = x.shape[0] if a13.shape[1] != rank else rows
     return (
         2 * rows * packed * width
-        + 2 * rows * rank * (width + packed)
+        + 2 * token_rows * a13.shape[1] * width
+        + 2 * rows * rank * packed
         + 5 * rows * (packed // 2)
     )
 
@@ -914,8 +971,9 @@ def _up_backward_flops(
     rows, packed = grad_h.shape
     width, rank = a_shape[2], a_shape[1]
     gemms = 2 * rows * packed * width
-    branch = 2 * rows * rank * (packed + width)
-    factors = 2 * rows * rank * (width + packed)
+    token_rows = x.shape[0] if rank != b_shape[2] else rows
+    branch = 2 * (token_rows * rank * width + rows * b_shape[2] * packed)
+    factors = branch
     return (
         gemms * ((weight_shape[0] > 0) + (gate_up is not None))
         + branch * (b13 is not None)
@@ -927,7 +985,12 @@ def _up_backward_flops(
 def _down_flops(a, h, down, a2, b2, *_rest, out_val=None, **_kwargs):
     rows, out, inner = a.shape[0], down.shape[1], down.shape[2]
     rank = a2.shape[1]
-    return 2 * rows * out * inner + 2 * rows * rank * (inner + out) + 2 * rows * out
+    token_rows = _rest[5].shape[0] if b2.shape[0] != a2.shape[0] else rows
+    return (
+        2 * rows * out * inner
+        + 2 * rank * (rows * inner + token_rows * out)
+        + 2 * rows * out
+    )
 
 
 @flop_formula(_down_backward)
@@ -952,8 +1015,9 @@ def _down_backward_flops(
     rows, inner = h.shape[0], h.shape[1] // 2
     out, rank = b_shape[1], a_shape[1]
     gemm = 2 * rows * out * inner
-    branch = 2 * rows * rank * (out + inner)
-    factors = 2 * rows * rank * (inner + out)
+    token_rows = grad_output.shape[0] if b_shape[0] != a_shape[0] else rows
+    branch = 2 * rank * (token_rows * out + rows * inner)
+    factors = branch
     return (
         gemm * (1 + (weight_shape[0] > 0))
         + branch
@@ -969,10 +1033,12 @@ def _aligned_factors(a, b):
     shapes. Aligned ranks take the original tensors without any extra copy.
     Base weights, including FP8 containers, are never touched.
     """
-    padding = -a.shape[1] % ROW_ALIGNMENT
+    padding = -b.shape[2] % ROW_ALIGNMENT
     if not padding:
         return a, b
-    return bf16.padded(a, (0, 0, 0, padding)), bf16.padded(b, (0, padding))
+    parts = a.shape[1] // b.shape[2]
+    a = bf16.padded(a.unflatten(1, (parts, -1)), (0, 0, 0, padding)).flatten(1, 2)
+    return a, bf16.padded(b, (0, padding))
 
 
 def sonicmoe_up(

@@ -191,8 +191,13 @@ def dispatch_backward(source, slots):
     return output
 
 
-def combine(source, slots, weights, residual):
-    output = torch.empty_like(residual)
+def combine(source, slots, weights, residual=None):
+    """Reduce sorted expert rows, optionally adding a token residual."""
+    output = (
+        source.new_empty((slots.shape[0], source.shape[1]))
+        if residual is None
+        else torch.empty_like(residual)
+    )
     if triton is not None and source.is_cuda:
         _gather_sum_kernel[
             (
@@ -203,7 +208,7 @@ def combine(source, slots, weights, residual):
             source,
             slots,
             weights,
-            residual,
+            source if residual is None else residual,
             output,
             slots.shape[0],
             source.shape[1],
@@ -212,13 +217,15 @@ def combine(source, slots, weights, residual):
             BM=_BM,
             BD=_BD,
             USE_WEIGHTS=True,
-            HAS_RESIDUAL=True,
+            HAS_RESIDUAL=residual is not None,
         )
         return output
     result = (_native_torch_gather(source, slots) * weights.float().unsqueeze(-1)).sum(
         1
     )
-    output.copy_((residual.float() + result).to(output.dtype))
+    if residual is not None:
+        result = residual.float() + result
+    output.copy_(result)
     return output
 
 

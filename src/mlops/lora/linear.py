@@ -50,8 +50,58 @@ _projection_add.register_autograd(_projection_grad, setup_context=_projection_co
 
 
 @flop_formula(_projection_add)
-def _projection_flops(base, inner, weight, scale, **_kwargs):
+def _projection_flops(base, inner, weight, scale, parts=None, **_kwargs):
     return base.numel() * (2 * weight.shape[1] + 1 + int(scale != 1.0))
+
+
+@torch.library.custom_op("mlops::lora_split_projection_add", mutates_args=())
+def _split_add(
+    base: torch.Tensor,
+    inner: torch.Tensor,
+    weight: torch.Tensor,
+    scale: float,
+    parts: list[int],
+) -> torch.Tensor:
+    from ..kernels.lora_linear import projection_add
+
+    return projection_add(base, inner, weight, scale, parts)
+
+
+@_split_add.register_fake
+def _split_fake(base, inner, weight, scale, parts):
+    return torch.empty_like(base)
+
+
+def _split_context(ctx, inputs, output):
+    _, inner, weight, ctx.scale, ctx.parts = inputs
+    ctx.save_for_backward(inner, weight)
+
+
+def _split_grad(ctx, grad):
+    inner, weight = ctx.saved_tensors
+    dz, dw = [], []
+    for g, z, w in zip(
+        grad.split(ctx.parts, -1),
+        inner.chunk(len(ctx.parts), -1),
+        weight.split(ctx.parts, 0),
+        strict=True,
+    ):
+        if ctx.needs_input_grad[1]:
+            dz.append(g @ w)
+        if ctx.needs_input_grad[2]:
+            dw.append(g.reshape(-1, g.shape[-1]).T @ z.reshape(-1, z.shape[-1]))
+
+    def join(values, axis):
+        if not values:
+            return None
+        result = torch.cat(values, axis)
+        return result if ctx.scale == 1.0 else result * ctx.scale
+
+    return grad, join(dz, -1), join(dw, 0), None, None
+
+
+_split_add.register_autograd(_split_grad, setup_context=_split_context)
+flop_formula(_split_add)(_projection_flops)
 
 
 class LoRALinear(nn.Module):
@@ -69,9 +119,20 @@ class LoRALinear(nn.Module):
         self._base_reset = type(base).reset_parameters
         if hasattr(base, "initializer_range"):
             self.initializer_range = base.initializer_range
+        self.splits = (
+            getattr(base, "lora_splits", None) if config.split_projections else None
+        )
+        if self.splits and (
+            sum(self.splits) != self.out_features or min(self.splits) < 1
+        ):
+            raise ValueError("invalid output widths for split LoRA")
         options = {"device": base.weight.device, "dtype": config.factor_dtype}
         self.lora_a = nn.Parameter(
-            torch.empty(config.rank, self.in_features, **options)
+            torch.empty(
+                config.rank * (len(self.splits) if self.splits else 1),
+                self.in_features,
+                **options,
+            )
         )
         self.lora_b = nn.Parameter(
             torch.empty(self.out_features, config.rank, **options)
@@ -103,7 +164,21 @@ class LoRALinear(nn.Module):
             and weight.is_contiguous()
             and torch.cuda.get_device_capability(base.device)[0] >= 8
         ):
+            if self.splits:
+                return _split_add(base, inner, weight, scale, list(self.splits))
             return _projection_add(base, inner, weight, scale)
+        if self.splits:
+            return base + scale * torch.cat(
+                [
+                    F.linear(z, w)
+                    for z, w in zip(
+                        inner.chunk(len(self.splits), -1),
+                        weight.split(self.splits, 0),
+                        strict=True,
+                    )
+                ],
+                -1,
+            )
         update = F.linear(inner, weight)
         return base + (update if scale == 1.0 else scale * update)
 

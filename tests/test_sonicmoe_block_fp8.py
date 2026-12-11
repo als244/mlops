@@ -465,13 +465,20 @@ def _lora_inputs(seed, *, block_weights, expert_width=EXPERT_WIDTH):
 @hopper
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("expert_width", [EXPERT_WIDTH, 128])
-def test_a_block_base_matches_the_bf16_base_under_lora(mode, expert_width):
+@pytest.mark.parametrize("shared_outer", [False, True])
+def test_a_block_base_matches_the_bf16_base_under_lora(
+    mode, expert_width, shared_outer
+):
     """At expert width 128 the LoRA up projection runs the fused SwiGLU GEMM."""
 
     def run(implementation, block_weights):
         primals, bias = _lora_inputs(
             5, block_weights=block_weights, expert_width=expert_width
         )
+        if shared_outer:
+            gate = primals[5][:2].detach().reshape(1, 2 * RANK, WIDTH).requires_grad_()
+            down = primals[8][:1].detach().requires_grad_()
+            primals = (*primals[:5], gate, *primals[6:8], down)
         output, aux, *_ = expert_lora(
             *primals,
             top_k=TOP_K,
