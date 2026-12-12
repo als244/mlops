@@ -75,10 +75,21 @@ the base MoE directly. All three modes leave the choice of which dense
 modules to adapt to the caller.
 
 The shared layout packs two independent input projections in gate/up A.
-The builtin and SonicMoE paths compute these once per token. A paired
-grouped GEMM applies each selected expert's B matrices. For down, the
-route-weighted sum of rank vectors precedes the common B projection,
-avoiding a second `[tokens × top_k, D]` adapter output. Backward sums
+The builtin and SonicMoE paths compute these once per token. Each selected
+expert applies its gate B to the gate features and its up B to the up
+features. A paired grouped GEMM reads the two feature sets separately.
+For large batches on Hopper, SonicMoE can instead run a single Quack
+grouped GEMM with alternating rows `[B_gate, 0]` and `[0, B_up]`. The
+zeros prevent cross terms. Backward uses the same layout for input
+gradients and extracts the two trainable blocks of the B gradient.
+
+This optimization requires a physical rank of 32, at least 256 routed
+rows per expert on average and a padded buffer of at most 64 MiB at
+FP32 precision. The padding is temporary. Parameter, optimizer state
+and checkpoint shapes stay unchanged.
+
+For down, the route-weighted sum of rank vectors precedes the common B
+projection, avoiding a second `[tokens × top_k, D]` adapter output. Backward sums
 cotangents over all routes for the common factors. The frozen base still
 provides input gradients.
 

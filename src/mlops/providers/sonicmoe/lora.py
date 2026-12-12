@@ -5,7 +5,7 @@ router with its own backward) and SonicMoE's routing metadata, and runs
 everything else as two opaque operators that take a base weight with its two
 low-rank factors. Local expert kernels live in ``mlops.kernels.quack_moe``
 and are shared with the EP adapter; this provider performs no inter-rank
-communication. It composes the following fused pieces:
+communication. The per-expert layout uses the following fused operations.
 
 * up: the routed rows are never materialized -- the rank projection
   ``z = x @ Aᵀ`` and the base GEMM gather them from the token rows through
@@ -26,13 +26,19 @@ communication. It composes the following fused pieces:
   the pre-activation gradient ``dh`` of ``score · r`` and, when a weight or
   factor gradient needs it, ``a' = score · a``.
 
-So no ``[rows, H]`` gather or scatter runs outside a GEMM, no LoRA term is
+In this layout no ``[rows, H]`` gather or scatter runs outside a GEMM, no LoRA term is
 added by a separate pass, no branch gradient is summed by autograd, and the
 activation is neither saved nor re-read. The LoRA scale is folded into the
 small ``B`` factors by the composition, which hands ``B`` for the up
 projection with its gate/up rows interleaved, the order of ``h``. Base
 weights get weight gradients only when they require them; frozen factors
 cost no factor-gradient GEMM.
+
+With shared outer factors the two A projections run once per token. The
+interleaved gate and up rows use different halves of the rank features.
+Large Hopper batches use a temporary block-diagonal B in Quack, while the
+paired kernels address each half directly. The down projection combines
+routed rank vectors before applying the shared B once per token.
 
 FP8 base weights (``QuackFP8Weight`` or ``BlockFP8Weight`` containers, or
 ``compute_precision="fp8_current"`` / ``"fp8_block"``) run the two heavy
@@ -92,6 +98,39 @@ def interleaved_rows(b):
     """``[E, 2I, r]`` with gate rows then up rows -> gate/up rows alternating."""
     experts, packed, rank = b.shape
     return b.view(experts, 2, packed // 2, rank).transpose(1, 2).reshape(b.shape)
+
+
+def _use_padded_quack(x, rows, b_shape):
+    """Amortize packing across routed rows and bound the extra scratch.
+
+    On Hopper the dense rank-64 product outperforms two interleaved rank-32
+    products at 256 or more rows per expert on average. Limit a padded
+    temporary to 64 MiB even for a float32 weight gradient.
+    """
+    experts, width, rank = b_shape
+    return (
+        rank == 32
+        and rows >= 256 * experts
+        and experts * width * (2 * rank) * 4 <= 64 << 20
+        and torch.cuda.get_device_capability(x.device)[0] == 9
+    )
+
+
+def _padded_gate_up_b(b):
+    """Interleave [B_gate, 0] and [0, B_up] rows for one grouped GEMM."""
+    experts, width, rank = b.shape
+    padded = b.new_zeros((experts, width, 2 * rank))
+    padded[:, ::2, :rank].copy_(b[:, ::2])
+    padded[:, 1::2, rank:].copy_(b[:, 1::2])
+    return padded
+
+
+def _padded_gate_up_b_grad(z, dh, offsets, gather, b_shape, dtype):
+    """Differentiate only the two trainable blocks, in interleaved row order."""
+    experts, width, rank = b_shape
+    full = _empty((experts, width, 2 * rank), dtype, z.device)
+    _per_expert_product(z, dh, full.mT, offsets, gather)
+    return torch.stack((full[:, ::2, :rank], full[:, 1::2, rank:]), dim=2).view(b_shape)
 
 
 def _low(x, factor, offsets, gather=None):
@@ -216,7 +255,10 @@ def _up_forward(
         # Separate gate/up A matrices shared by every expert. Only B needs
         # the expert permutation. Save the rank features once per token.
         z = x @ a13[0].T
-        c = paired_mm(z, b13, offsets, order=gather, interleaved=True)
+        if _use_padded_quack(x, gather.numel(), b13.shape):
+            c = _low(z, _padded_gate_up_b(b13), offsets, gather)
+        else:
+            c = paired_mm(z, b13, offsets, order=gather, interleaved=True)
     else:
         z = _low(x, a13, offsets, gather)
         c = _low(z, b13, offsets)
@@ -367,11 +409,17 @@ def _up_backward_impl(
     dh = grad_h.contiguous()
     rows, width = dh.shape[0], x.shape[1]
     shared = a_shape[1] == 2 * b_shape[2]
+    padded = shared and _use_padded_quack(x, rows, b_shape)
     dz = None
     if b13 is not None:
         if shared:
-            per_route = paired_mm(dh, b13, offsets, dgrad=True, interleaved=True)
+            per_route = (
+                _through(dh, _padded_gate_up_b(b13), offsets)
+                if padded
+                else paired_mm(dh, b13, offsets, dgrad=True, interleaved=True)
+            )
             dz = dispatch_backward(per_route, reverse.view(-1, top_k))
+            del per_route
         else:
             dz = _through(dh, b13, offsets)
     dx = None
@@ -424,14 +472,17 @@ def _up_backward_impl(
     da13 = db13 = None
     if z is not None and shared:
         da13 = torch.mm(dz.T, x, out_dtype=dtype).unsqueeze(0)
-        db13 = paired_wgrad(
-            z,
-            dh,
-            offsets,
-            _empty(b_shape, dtype, x.device),
-            interleaved=True,
-            order=gather,
-        )
+        if padded:
+            db13 = _padded_gate_up_b_grad(z, dh, offsets, gather, b_shape, dtype)
+        else:
+            db13 = paired_wgrad(
+                z,
+                dh,
+                offsets,
+                _empty(b_shape, dtype, x.device),
+                interleaved=True,
+                order=gather,
+            )
     elif z is not None:
         da13 = _parameter_product(
             gradient_outputs,

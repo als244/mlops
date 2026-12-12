@@ -512,3 +512,45 @@ def test_shared_outer_sonicmoe(rank, grad_dtype):
     expected = _run("builtin", 9, "topk_then_softmax", **options)
     for value, reference in zip(actual, expected, strict=True):
         _assert_close(value, reference, fp32=2e-2)
+
+
+def test_shared_gate_up_packing_and_dispatch(monkeypatch):
+    # Distinct, nonzero gate and up features expose accidental cross terms.
+    z = torch.randn(5, 2, 32, dtype=torch.float64)
+    b = torch.randn(4, 80, 32, dtype=torch.float64)
+    padded = sonicmoe_lora._padded_gate_up_b(b)
+    actual = z.flatten(1) @ padded.mT
+    expected = torch.stack([z[:, i] @ b[:, i::2].mT for i in range(2)], dim=-1).flatten(
+        -2
+    )
+    torch.testing.assert_close(actual, expected)
+    use = sonicmoe_lora._use_padded_quack
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    assert use(z, 65536, (256, 1024, 32))
+    assert not use(z, 65535, (256, 1024, 32))
+    assert not use(z, 65536, (256, 2048, 32))
+    assert not use(z, 65536, (256, 1024, 16))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    assert not use(z, 65536, (256, 1024, 32))
+
+
+@pytest.mark.gpu
+@hopper
+@pytest.mark.parametrize("grad_dtype", [None, torch.float32])
+def test_padded_shared_gate_up_hopper(monkeypatch, grad_dtype):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Padded dispatch is specific to Hopper")
+    monkeypatch.setitem(globals(), "ROWS", 1024)
+    options = {
+        "train_base": False,
+        "rank": 32,
+        "grad_dtype": grad_dtype,
+        "shared_outer": True,
+    }
+    actual = _run("sonicmoe", 9, "topk_then_softmax", **options)
+    monkeypatch.setattr(sonicmoe_lora, "_use_padded_quack", lambda *args: False)
+    paired = _run("sonicmoe", 9, "topk_then_softmax", **options)
+    reference = _run("builtin", 9, "topk_then_softmax", **options)
+    for value, previous, expected in zip(actual, paired, reference, strict=True):
+        _assert_close(value, previous, bf16=0.005, fp32=0.005)
+        _assert_close(value, expected, fp32=0.02)
