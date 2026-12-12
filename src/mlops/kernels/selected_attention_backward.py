@@ -80,6 +80,9 @@ def _selected_gqa_backward_group_starts(
     ENDS,
     CURSOR,
     MEMBERS,
+    JOB_ENDS,
+    JOBS,
+    PER_JOB: tl.constexpr,
     first,
     rows,
     T: tl.constexpr,
@@ -99,6 +102,18 @@ def _selected_gqa_backward_group_starts(
     if SCATTER:
         begin = tl.load(ENDS + key_bin, valid, 0) - tl.load(COUNTS + key_bin, valid, 0)
         offset = tl.atomic_add(CURSOR + key_bin, 1, valid, sem="relaxed")
+        if JOBS is not None:
+            # The first writer in each group of PER_JOB records its bin.
+            # This inverts the prefix sums without another kernel or a
+            # per-CTA binary search for each KV head.
+            lead = valid & (offset % PER_JOB == 0)
+            jobs_end = tl.load(JOB_ENDS + key_bin, lead, 0)
+            jobs_count = tl.load(COUNTS + key_bin, lead, 0)
+            job = jobs_end - tl.cdiv(jobs_count, PER_JOB) + offset // PER_JOB
+            addr = batch * (tl.cdiv(T, BLOCK) + tl.cdiv(WINDOW * COUNT, PER_JOB)) + job
+            tl.store(
+                JOBS + addr, (key_bin - batch * tl.cdiv(T, BLOCK)).to(tl.int32), lead
+            )
         # With packed documents a start can be unaligned within its physical bin.
         member = slot * BLOCK + start % BLOCK
         tl.store(MEMBERS + batch * WINDOW * COUNT + begin + offset, member, valid)
@@ -114,6 +129,7 @@ def _selected_gqa_backward_kv(
     COUNTS,
     ENDS,
     JOB_ENDS,
+    JOBS,
     MEMBERS,
     DK,
     DV,
@@ -137,21 +153,28 @@ def _selected_gqa_backward_kv(
     ends = JOB_ENDS + batch * bins
     # The final prefix sum lives on device. Use a shape-only launch bound.
     if job < tl.load(ends + bins - 1):
-        lo, hi = 0, bins - 1
-        for _ in tl.static_range(SEARCH_STEPS):
-            mid = (lo + hi) // 2
-            right = tl.load(ends + mid) <= job
-            lo, hi = tl.where(right, mid + 1, lo), tl.where(right, hi, mid)
-        key_bin = lo
+        if JOBS is not None:
+            addr = batch * (bins + tl.cdiv(WINDOW * COUNT, PER_JOB)) + job
+            key_bin = tl.load(JOBS + addr)
+        else:
+            # An archived graph has no allocation for the direct job map.
+            lo, hi = 0, bins - 1
+            for _ in tl.static_range(SEARCH_STEPS):
+                mid = (lo + hi) // 2
+                right = tl.load(ends + mid) <= job
+                lo, hi = tl.where(right, mid + 1, lo), tl.where(right, hi, mid)
+            key_bin = lo
         count = tl.load(COUNTS + batch * bins + key_bin)
         begin = tl.load(ENDS + batch * bins + key_bin) - count
         first_job = tl.load(ends + key_bin) - tl.cdiv(count, PER_JOB)
         first_member = (job - first_job) * PER_JOB
         head = tl.arange(0, QUERIES * ratio)
-        key = tl.arange(0, 16)
+        # Four-key blocks cover at most seven physical keys after shifting.
+        # Put that axis on the eight-wide N side of the tensor-core product.
+        key = tl.arange(0, 8)
         feature = tl.arange(0, D)
-        dk = tl.zeros((16, D), tl.float32)
-        dv = tl.zeros((16, D), tl.float32)
+        dk = tl.zeros((D, 8), tl.float32)
+        dv = tl.zeros((D, 8), tl.float32)
         for tile in range(tl.cdiv(tl.minimum(PER_JOB, count - first_member), QUERIES)):
             member = first_member + tile * QUERIES + head // ratio
             valid = member < count
@@ -172,18 +195,20 @@ def _selected_gqa_backward_kv(
             ).to(tl.uint32)
             ds = (packed >> 16).to(tl.uint16).to(q.dtype, bitcast=True)
             p = packed.to(tl.uint16).to(q.dtype, bitcast=True)
-            dk += tl.dot(ds, q)
-            dv += tl.dot(p, grad)
+            dk += tl.dot(tl.trans(q), tl.trans(ds))
+            dv += tl.dot(tl.trans(grad), tl.trans(p))
         row = key_bin * BLOCK + key
         # Shifted starts from this bin cover at most 2 * BLOCK - 1 physical keys.
         valid = (key < 2 * BLOCK - 1) & (row < T)
         offset = (((batch * T + row) * G + group) * D)[:, None] + feature[None, :]
-        tl.atomic_add(DK + offset, dk, valid[:, None], sem="relaxed")
-        tl.atomic_add(DV + offset, dv, valid[:, None], sem="relaxed")
+        tl.atomic_add(DK + offset, tl.trans(dk), valid[:, None], sem="relaxed")
+        tl.atomic_add(DV + offset, tl.trans(dv), valid[:, None], sem="relaxed")
 
 
-def grouped_backward(q, k, v, starts, out, lse, grad, block_size):
+def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs=True):
     """Compute dQ by query and reduce dK/dV over at most 64 selected blocks per job."""
+    if block_size != 4:
+        raise ValueError("grouped KV reduction requires four-key blocks")
     batch, tokens, heads, width = q.shape
     groups = k.shape[2]
     count = starts.shape[-1]
@@ -201,6 +226,14 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size):
     members = torch.empty((batch, window, count), device=q.device, dtype=torch.int32)
     counts = torch.empty((batch, bins), device=q.device, dtype=torch.int32)
     cursor = torch.empty_like(counts)
+    # At most one partially filled job per bin, plus the full jobs.
+    jobs = None
+    if direct_jobs:
+        jobs = torch.empty(
+            (batch, bins + triton.cdiv(window * count, per_job)),
+            dtype=torch.int32,
+            device=q.device,
+        )
     for first in range(0, tokens, window):
         rows = min(window, tokens - first)
         grid = (triton.cdiv(rows * count, 256), batch)
@@ -233,6 +266,9 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size):
             None,
             None,
             None,
+            None,
+            None,
+            per_job,
             first,
             rows,
             tokens,
@@ -250,6 +286,9 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size):
             ends,
             cursor,
             members,
+            job_ends,
+            jobs,
+            per_job,
             first,
             rows,
             tokens,
@@ -267,6 +306,7 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size):
             counts,
             ends,
             job_ends,
+            jobs,
             members,
             dk,
             dv,

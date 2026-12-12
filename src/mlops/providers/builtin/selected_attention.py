@@ -79,6 +79,7 @@ def _grouped_bwd(
     out: torch.Tensor,
     lse: torch.Tensor,
     block_size: int,
+    direct_jobs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Device choice belongs inside the op so graph capture can run on a CPU host.
     if torch.cuda.get_device_capability(q.device) not in ((8, 6), (9, 0), (12, 0)):
@@ -89,12 +90,22 @@ def _grouped_bwd(
         )
     from ...kernels.selected_attention_backward import grouped_backward
 
-    return grouped_backward(q, k, v, starts, out, lse, grad.contiguous(), block_size)
+    return grouped_backward(
+        q,
+        k,
+        v,
+        starts,
+        out,
+        lse,
+        grad.contiguous(),
+        block_size,
+        direct_jobs=direct_jobs,
+    )
 
 
 @_grouped_bwd.register_fake
 @_bwd.register_fake
-def _bwd_fake(grad, q, k, v, starts, out, lse, block_size):
+def _bwd_fake(grad, q, k, v, starts, out, lse, block_size, direct_jobs=False):
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
 
@@ -116,8 +127,9 @@ def _autograd(ctx, grad, _lse):
         and starts.shape[-1] == 513
         and ctx.block_size == 4
     )
-    op = _grouped_bwd if grouped else _bwd
-    return (*op(grad, q, k, v, starts, out, lse, ctx.block_size), None, None)
+    args = grad, q, k, v, starts, out, lse, ctx.block_size
+    derivatives = _grouped_bwd(*args, True) if grouped else _bwd(*args)
+    return (*derivatives, None, None)
 
 
 _fwd.register_autograd(_autograd, setup_context=_ctx)
@@ -129,7 +141,9 @@ def _forward_flops(q, k, v, starts, block_size, out_val=None):
 
 
 @flop_formula(_bwd, _grouped_bwd)
-def _backward_flops(grad, q, k, v, starts, out, lse, block_size, out_val=None):
+def _backward_flops(
+    grad, q, k, v, starts, out, lse, block_size, direct_jobs=False, out_val=None
+):
     return 10 * q.numel() * starts.shape[-1] * block_size
 
 

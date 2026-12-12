@@ -299,10 +299,13 @@ def test_long_grouped_backward_uses_saved_selection_across_query_windows():
     assert grouped in calls
     assert str(grouped) in COMPLETE_SEQUENCE_TARGETS
     assert torch.ops.mlops.selected_block_gqa_bwd.default not in calls
+    assert next(n for n in graph.graph.nodes if n.target == grouped).args[-1] is True
     actual = graph(q, k, v, starts, grad)
     out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
     reference = torch.ops.mlops.selected_block_gqa_bwd(
         grad, q, k, v, starts, out, lse, 4
     )
-    for got, want in zip(actual, reference, strict=True):
-        assert (got.float() - want.float()).norm() / want.float().norm() < 0.001
+    archived = grouped(grad, q, k, v, starts, out, lse, 4)
+    for result in (actual, archived):
+        for got, want in zip(result, reference, strict=True):
+            assert (got.float() - want.float()).norm() / want.float().norm() < 0.001
