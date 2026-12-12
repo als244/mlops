@@ -198,12 +198,18 @@ selected indices, padded with -1.
 
 ## Compressed blocks and grouped-query attention
 
-`mlops.select_compressed_blocks(q, pooled, ends, positions, block_size, budget)`
+`mlops.select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False)`
 accepts index queries `[B,T,Hindex,Dindex]`, pooled keys `[B,P,Dindex]`,
 inclusive physical block ends `[B,P]` and document-relative token positions
 `[B,T]`. Positions restart at zero for each packed document. A negative end
 marks an unused pool. The token budget must be a positive multiple of the
 block size.
+
+Set `physical_blocks=True` for the layout returned by
+`mlops.qwen4.compress_keys`. Column `j` must be empty or have its end
+between `j * block_size` inclusive and `(j + 1) * block_size` exclusive.
+This promise lets CUDA skip future columns without a device synchronization.
+Leave it disabled for reordered or arbitrary pools.
 
 For each query, the selector sums the positive parts of its per-head dot
 products with each eligible pooled key. It returns INT32 physical starts

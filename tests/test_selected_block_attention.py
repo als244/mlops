@@ -309,3 +309,45 @@ def test_long_grouped_backward_uses_saved_selection_across_query_windows():
     for result in (actual, archived):
         for got, want in zip(result, reference, strict=True):
             assert (got.float() - want.float()).norm() / want.float().norm() < 0.001
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_physical_ranking_packed_boundaries_dense_ties_and_nondefault_stream():
+    from mlops.kernels.physical_block_ranking import rank_kernel
+
+    if rank_kernel(torch.device("cuda", torch.cuda.current_device())) is None:
+        pytest.skip("CUB headers and NVRTC required")
+    torch.manual_seed(71)
+    # A document boundary in the middle of a pool and enough valid
+    # tied columns to exceed the on-chip shortlist.
+    tokens = 8192
+    with torch.cuda.stream(torch.cuda.Stream()):
+        pos = torch.arange(tokens, device="cuda").repeat(2, 1)
+        pos[1, 1103:] -= 1103
+        physical = torch.arange(tokens, device="cuda").expand_as(pos)
+        ends = torch.where(pos % 4 == 3, physical, -1).view(2, -1, 4).amax(-1)
+        q = torch.randn(2, tokens, 4, 128, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(2, tokens // 4, 128, dtype=q.dtype, device="cuda")
+        q[:, -17:] = 0
+        k[0, 501:1900] = k[0, 0].clone()
+        fast = select_compressed_blocks(q, k, ends, pos, 4, 2048, physical_blocks=True)
+        generic = select_compressed_blocks(q, k, ends, pos, 4, 2048)
+        torch.testing.assert_close(fast, generic, atol=0, rtol=0)
+        assert fast[1, 1103, :-1].eq(-1).all()
+        assert fast[1, 1103, -1] == 1103
+        torch.testing.assert_close(
+            fast[0, -1, :-1], torch.arange(0, 2048, 4, device="cuda", dtype=torch.int32)
+        )
+
+
+def test_physical_block_promise_is_optional_for_arbitrary_ends():
+    q = torch.ones(1, 8, 4, 128)
+    k = torch.ones(1, 2, 128)
+    pos = torch.arange(8)[None]
+    ends = torch.tensor([[7, 3]])
+    # Earlier *column* breaks a tie even for non-monotonic physical ends.
+    assert select_compressed_blocks(q, k, ends, pos, 4, 4)[0, -1, 0] == 4
+    ends = ends.flip(-1)
+    expected = select_compressed_blocks(q, k, ends, pos, 4, 4)
+    actual = select_compressed_blocks(q, k, ends, pos, 4, 4, physical_blocks=True)
+    assert torch.equal(actual, expected)

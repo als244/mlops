@@ -58,10 +58,24 @@ complete blocks within each packed sequence. Equal scores prefer the earlier
 physical block. Each query gets an int32 start per selected block and one
 more for its causal tail.
 
-CUDA batches up to 1,024 queries per score grid and writes their ordered
-physical starts in a second grid, `_rank_compressed_blocks`. The FP32 score
-tile has a 64 MiB budget and holds at least one complete row. The same kernel
-runs on each supported CUDA architecture.
+With `physical_blocks=True`, the BF16 four-head, width-128 indexer can
+skip key columns beyond each query tile's causal prefix. For aligned lengths
+from 8,192 through 1,048,576 (multiples of 1,024), four-key blocks, 512
+winners and int64 positions and ends, `_score_physical_blocks` reuses a
+128-key tile across four 64-query products. Packed boundaries still mask
+each score. `rank_physical_blocks` counts the score distribution for each
+row and sorts up to 1,024 candidates in shared memory. When the cutoff bin
+contains too many candidates, byte-wise radix selection finds the exact
+last winning key, including its column tie breaker. No global shortlist
+is needed. The FP32 score buffer takes 64 MiB at 64K, 128 MiB at 128K
+and up to 256 MiB on SM90 or 128 MiB elsewhere at longer lengths.
+
+The specialized ranker uses PyTorch's NVRTC kernel loader and CUB headers
+from the CUDA toolkit. Keep the toolkit available to both measurement and
+execution workers. Without these headers, for arbitrary pool layouts and
+for other shapes, CUDA uses `_pooled_scores_kernel` and
+`_rank_compressed_blocks`. This path batches up to 1,024 queries with a
+64 MiB FP32 score budget and holds at least one complete row.
 
 Rows of up to 4,096 pooled keys with up to 2,048 requested starts fit in a
 single on-chip sort. For longer rows, the kernel samples a threshold, checks
@@ -71,7 +85,7 @@ the exact rank, including how many equal scores to keep in physical order.
 For more than 2,048 requested starts, independent thread blocks find disjoint
 rank intervals and use their portion of the output as scratch.
 
-The 512-block selection at 64K uses 64 MiB of scores and 4 MiB of candidate
+On the general path, 512-block selection at 64K uses 64 MiB of scores and 4 MiB of candidate
 IDs. At 128K, the same score budget covers 512 queries and the candidate
 buffer occupies 2 MiB.
 
@@ -87,14 +101,20 @@ head width 256, four-token blocks and 513 selection slots use grouped backward
 from 4,096 tokens per sequence. `_selected_gqa_backward_queries` computes the
 query gradient and saves the rounded softmax probabilities and score gradients
 for a window of up to 2,048 queries. `_selected_gqa_backward_group_starts`
-indexes those queries by the physical blocks they selected.
+indexes those queries by the physical blocks they selected. The first member
+of each reduction job also records its block number. A single lookup replaces
+a binary search through block offsets in each key and value reduction.
 `_selected_gqa_backward_kv` sums contributions from up to 64 block selections
 in FP32 before adding them to the key and value gradients. Unaligned starts,
 duplicates and causal tails keep their original contributions.
 
 Per batch element, a full window's coefficient tile occupies 256.5 MiB and
-its membership list occupies about 4 MiB. Both are reused across windows.
-Previously captured graphs and other CUDA geometries use
+its membership list occupies about 4 MiB. At 256K the direct job map adds
+320.125 KiB. These buffers are reused across windows. A four-key selection
+can touch up to seven keys in a physical bin. Transposing the two products
+puts that dimension on the eight-wide side of the tensor-core instruction.
+Archived grouped graphs retain their prefix search and allocation contract.
+Other CUDA geometries use
 `mlops_selected_block_gqa_backward`, which accumulates FP32 gradients by
 query. PyTorch provides the CPU and FP32 attention path.
 

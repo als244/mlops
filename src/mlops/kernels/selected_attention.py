@@ -175,9 +175,17 @@ def block_scores(q, pooled, ends, positions, first, block_size, *, out=None):
     return scores
 
 
-def select_block_starts(q, pooled, ends, positions, block_size, selected):
+def select_block_starts(
+    q, pooled, ends, positions, block_size, selected, *, physical_blocks=False
+):
     """Score a bounded batch of queries and write their ordered physical starts."""
     from .compressed_block_ranking import _rank_compressed_blocks
+
+    if physical_blocks:
+        from .physical_block_ranking import select_physical_blocks
+
+        if select_physical_blocks(q, pooled, ends, positions, block_size, selected):
+            return selected
 
     batch, tokens = positions.shape
     pools = pooled.shape[1]

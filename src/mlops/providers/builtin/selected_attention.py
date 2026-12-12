@@ -199,7 +199,9 @@ def selected_block_attention(q, k, v, starts, block_size):
     return torch.cat(chunks, dim=1) if chunks else q + (k.sum() + v.sum()) * 0.0
 
 
-def _select(q, pooled, ends, positions, block_size, budget, *, fused):
+def _select(
+    q, pooled, ends, positions, block_size, budget, *, fused, physical_blocks=False
+):
     batch, tokens, _, _ = q.shape
     pools = pooled.shape[1]
     keep = min(budget // block_size, pools)
@@ -214,7 +216,15 @@ def _select(q, pooled, ends, positions, block_size, budget, *, fused):
     if fused and pools:
         from ...kernels.selected_attention import select_block_starts
 
-        return select_block_starts(q, pooled, ends, positions, block_size, selected)
+        return select_block_starts(
+            q,
+            pooled,
+            ends,
+            positions,
+            block_size,
+            selected,
+            physical_blocks=physical_blocks,
+        )
     # Bound score and ranking scratch independently of sequence length.
     per_pass = max(1, min(256, (1 << 20) // max(pools, 1)))
     token = torch.arange(tokens, device=q.device)
@@ -253,6 +263,7 @@ def select_compressed_blocks(
     positions: torch.Tensor,
     block_size: int,
     budget: int,
+    physical_blocks: bool = False,
 ) -> torch.Tensor:
     """Select scored complete blocks within each packed sequence and its causal tail."""
     if (
@@ -277,11 +288,20 @@ def select_compressed_blocks(
         and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and 0 < q.shape[-1] <= 256
     )
-    return _select(q, pooled, ends, positions, block_size, budget, fused=fused)
+    return _select(
+        q,
+        pooled,
+        ends,
+        positions,
+        block_size,
+        budget,
+        fused=fused,
+        physical_blocks=physical_blocks,
+    )
 
 
 @select_compressed_blocks.register_fake
-def _select_fake(q, pooled, ends, positions, block_size, budget):
+def _select_fake(q, pooled, ends, positions, block_size, budget, physical_blocks=False):
     return q.new_empty(
         (*q.shape[:2], min(budget // block_size, pooled.shape[1]) + 1),
         dtype=torch.int32,
@@ -289,7 +309,9 @@ def _select_fake(q, pooled, ends, positions, block_size, budget):
 
 
 @flop_formula(select_compressed_blocks)
-def _selection_flops(q, pooled, ends, positions, block_size, budget, out_val=None):
+def _selection_flops(
+    q, pooled, ends, positions, block_size, budget, physical_blocks=False, out_val=None
+):
     return 2 * q.numel() * pooled.shape[1]
 
 

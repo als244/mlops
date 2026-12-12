@@ -8,9 +8,18 @@ from .providers.builtin.selected_attention import (
 )
 
 
-def select_compressed_blocks(q, pooled, ends, positions, block_size, budget):
-    """Select causal blocks for each query and return their packed start indices."""
-    return _select_compressed_blocks(q, pooled, ends, positions, block_size, budget)
+def select_compressed_blocks(
+    q, pooled, ends, positions, block_size, budget, *, physical_blocks=False
+):
+    """Select causal blocks and return the packed start indices.
+
+    Set ``physical_blocks=True`` only for physical-order pools. Each column j
+    must have end -1 or an end in [j * block_size, (j + 1) * block_size).
+    This allows skipping future columns without inspecting device data.
+    """
+    return _select_compressed_blocks(
+        q, pooled, ends, positions, block_size, budget, physical_blocks
+    )
 
 
 __all__ = ["select_compressed_blocks", "selected_block_attention"]

@@ -2312,7 +2312,7 @@ as the gain. Forward and backward use the same `eps`.
 
 ### `select_compressed_blocks`
 
-`select_compressed_blocks(q, pooled, ends, positions, block_size, budget)`
+`select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False)`
 scores pooled keys against the index queries. Physical block ends and
 document-relative positions enforce causality across packed documents.
 The result contains the selected block starts and a final causal tail.
