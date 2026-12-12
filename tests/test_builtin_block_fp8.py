@@ -17,7 +17,10 @@ def encode(matrix):
     for r in range(0, rows, 128):
         for c in range(0, cols, 128):
             values = matrix[..., r : r + 128, c : c + 128].float()
-            step = (values.abs().amax((-2, -1)) / 448).clamp_min(1e-12)
+            # Match correctly rounded FP32 division. CUDA scalar division
+            # can multiply by a rounded reciprocal and move an FP8 tie.
+            peak = values.abs().amax((-2, -1))
+            step = (peak.double() / 448).float().clamp_min(1e-12)
             scale[..., r // 128, c // 128] = step
             raw[..., r : r + 128, c : c + 128] = (
                 (values / step[..., None, None]).clamp(-448, 448).to(raw.dtype)
@@ -38,14 +41,30 @@ def test_requantize_updates_scales_from_each_master(shape, device):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
-def activation_tiles(x):
-    result = torch.empty_like(x, dtype=torch.float32)
-    for start in range(0, x.shape[1], 128):
-        group = x[:, start : start + 128].float()
+def activation_groups(x):
+    for group in x.float().split(128, dim=1):
         scale = group.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 448
-        result[:, start : start + 128] = (group / scale).clamp(-448, 448).to(
-            torch.float8_e4m3fn
-        ).float() * scale
+        yield (group / scale).clamp(-448, 448).to(torch.float8_e4m3fn), scale
+
+
+def activation_tiles(x):
+    return torch.cat([q.float() * s for q, s in activation_groups(x)], dim=1)
+
+
+def native_projection(x, weight, scales):
+    """Use PyTorch FP8 products to include the device's accumulation rounding."""
+    from torch.nn.functional import ScalingType, scaled_mm
+
+    unit = x.new_ones(1, dtype=torch.float32)
+    tensor = ScalingType.TensorWise
+    result = x.new_zeros((x.shape[0], weight.shape[0]), dtype=torch.float32)
+    for j, (q, step) in enumerate(activation_groups(x)):
+        w = weight[:, 128 * j : 128 * (j + 1)].contiguous()
+        partial = scaled_mm(
+            q.contiguous(), w.T, unit, tensor, unit, tensor, output_dtype=torch.float32
+        )
+        cols = scales[:, j].repeat_interleave(128)[: weight.shape[0]]
+        result += partial * (step * cols)
     return result
 
 
@@ -89,13 +108,21 @@ def test_dynamic_activation_groups_follow_gathered_logical_columns(interleaved):
     rows = x[gather.long()]
     if interleaved:
         rows = torch.cat((rows[:, ::2], rows[:, 1::2]), dim=1)
+    native = torch.cat(
+        (
+            native_projection(rows[:17], raw[0], scales[0]),
+            native_projection(rows[17:], raw[1], scales[1]),
+        )
+    )
+    torch.testing.assert_close(out, native, atol=2e-5, rtol=1e-5)
+    # Also bound the error against FP32 accumulation, including cancellation.
     rows = activation_tiles(rows)
     weights = (
         raw.float()
         * scales.repeat_interleave(128, 1).repeat_interleave(128, 2)[:, :192, :320]
     )
     expected = torch.cat((rows[:17] @ weights[0].T, rows[17:] @ weights[1].T))
-    torch.testing.assert_close(out, expected, atol=0.002, rtol=0.001)
+    assert (out - expected).norm() / expected.norm() < 5e-4
 
 
 @pytest.mark.parametrize("precision", ["bf16", "auto", "auto_block_128"])

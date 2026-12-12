@@ -44,7 +44,15 @@ def test_block_quantization_matches_the_cpu(ampere):
     weight = torch.randn(2, 256, 384, generator=torch.Generator().manual_seed(0))
     data, scale = quantize_blocks(weight.cuda())
     expected_data, expected_scale = quantize_blocks(weight)
-    # CUDA divides by a scalar through its reciprocal, so a scale may differ
-    # from the CPU's in its last bit; the E4M3 values come out the same here.
-    torch.testing.assert_close(scale.cpu(), expected_scale, rtol=2**-22, atol=0)
+    assert torch.equal(scale.cpu(), expected_scale)
     assert torch.equal(data.cpu().float(), expected_data.float())
+
+
+def test_scale_rounding_preserves_fp8_midpoints(ampere):
+    # A rounded reciprocal of 448 maps the second value to exactly 272,
+    # which rounds to 256. Dividing by the correctly rounded scale puts it
+    # just above the midpoint, so the correct E4M3 value is 288.
+    weight = torch.tensor([[3.0, 1.8214288]], device="cuda")
+    data, scale = quantize_blocks(weight)
+    assert scale.item() == torch.tensor(3.0 / 448).item()
+    assert data.float().tolist() == [[448.0, 288.0]]

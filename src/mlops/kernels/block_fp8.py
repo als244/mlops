@@ -103,7 +103,11 @@ def quantize_blocks(weight):
     value = weight.float().reshape(experts, out, inner)
     padded = _padded(value)
     blocks = padded.view(experts, padded.shape[1] // BLOCK, BLOCK, -1, BLOCK)
-    scale = (blocks.abs().amax(dim=(2, 4)) / E4M3_MAX).clamp_min(1e-12)
+    # CUDA folds a Python scalar divisor into a rounded reciprocal. At an
+    # E4M3 midpoint the last bit of a scale can change the stored byte.
+    peak = blocks.abs().amax(dim=(2, 4))
+    divisor = peak.new_full((), E4M3_MAX) if peak.is_cuda else E4M3_MAX
+    scale = (peak / divisor).clamp_min(1e-12)
     data = (value / _expanded(scale, out, inner)).clamp(-E4M3_MAX, E4M3_MAX)
     return data.to(torch.float8_e4m3fn).reshape(weight.shape), scale.reshape(
         *batch, _blocks(out), _blocks(inner)
