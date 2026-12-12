@@ -13,6 +13,7 @@ from mlops.attention_residual import attention_residual, attention_residual_stre
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import linear as lora_linear
 from mlops.lora import routing as lora_routing
+from mlops.lora import shared_outer as lora_shared_outer
 from mlops.preparation.packed_sequence import _prepare_op
 from mlops.projected_relative_attention import projected_relative_gqa
 from mlops.providers.builtin import (
@@ -141,6 +142,8 @@ FORWARD_OPERATORS = {
     "pooled_topk_builtin_triton": pooled_indexer._select,
     "lora_grouped_linear_fwd": lora_grouped._forward,
     "lora_projection_add": lora_linear._projection_add,
+    "lora_split_projection_add": lora_linear._split_add,
+    "lora_shared_gate_up": lora_shared_outer._gate_up,
     "lora_sonicmoe_up_fwd": sonicmoe_lora._up_forward,
     "lora_sonicmoe_down_fwd": sonicmoe_lora._down_forward,
     "lora_route": lora_routing._route,
@@ -217,6 +220,7 @@ BACKWARD_OPERATORS = {
     "sparse_latent_attention_hopper_bwd",
     "sparse_latent_rope_hopper_bwd",
     "lora_grouped_linear_bwd",
+    "lora_shared_gate_up_bwd",
     "lora_sonicmoe_up_bwd",
     "lora_sonicmoe_down_bwd",
     "lora_route_bwd",
@@ -666,6 +670,24 @@ def _router_logits_args():
     return _parameter(8, 32), _parameter(4, 32, dtype=torch.float32)
 
 
+def _shared_gate_up_args():
+    # Nonuniform routing with one empty expert and two choices per token.
+    ids = torch.tensor(
+        [[2, 0], [0, 3], [3, 2], [2, 3]], device="cuda", dtype=torch.int32
+    )
+    order, offsets, slots = lora_routing.layout(ids, 4)
+    return (
+        _parameter(8, 64),
+        _parameter(4, 32),
+        _parameter(4, 64, 16),
+        offsets,
+        order,
+        slots,
+        1.25,
+        None,
+    )
+
+
 def _sum_rows_args():
     order = torch.randperm(24, dtype=torch.int32, device="cuda")
     slots = torch.argsort(order).to(torch.int32).reshape(8, 3)
@@ -781,6 +803,18 @@ def _sonicmoe_lora_down_args(weight_grad_dtype=None, swiglu_limit=None):
 _LIMIT = 2.0
 
 OPCHECK_CASES = (
+    ("lora_shared_gate_up", lora_shared_outer._gate_up, _shared_gate_up_args),
+    (
+        "lora_split_projection_add",
+        lora_linear._split_add,
+        lambda: (
+            _parameter(2, 7, 384),
+            _parameter(2, 7, 32),
+            _parameter(384, 16),
+            1.25,
+            [128, 256],
+        ),
+    ),
     (
         "lora_projection_add",
         lora_linear._projection_add,
