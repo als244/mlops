@@ -12,7 +12,7 @@ select_rank_device()
 
 import torch
 import torch.distributed as dist
-from reference_te import check_router
+from reference_router import check_router
 
 from mlops.expert_parallel import TEMoEConfig
 from mlops.expert_parallel.reference import (
@@ -141,7 +141,7 @@ def run_window(
             with torch.no_grad():
                 ids, _ = layer.route(x)
             pr = routing_probabilities(
-                router_logits(xr, router, dtype=config.router_dtype, form="operands"),
+                router_logits(xr, router, dtype=config.router_weight_grad_dtype),
                 ids,
                 renormalize_topk=config.renormalize_topk,
             )

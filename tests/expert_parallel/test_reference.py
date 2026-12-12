@@ -1,5 +1,6 @@
 """The fixed-route reference has an independent per-token equation check."""
 
+import pytest
 import torch
 from torch.nn import functional as F
 
@@ -70,3 +71,25 @@ def test_reference_never_changes_supplied_routes():
     torch.testing.assert_close(
         y[0].float() / y[1].float(), torch.full((4,), 1.5), atol=0.01, rtol=0
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA router operand precision"
+)
+def test_router_reference_rounds_operands_and_keeps_fp32_weight_gradients():
+    x = torch.tensor(
+        [[1.0, 0.5], [-1.0, 0.25]],
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    w = torch.tensor([[1.001, -0.777], [0.91, 1.1]], device="cuda", requires_grad=True)
+    logits = router_logits(x, w)
+    expected = x.float() @ w.bfloat16().float().T
+    assert torch.equal(logits, expected)
+    assert not torch.equal(logits, x.float() @ w.T)
+    grad = torch.tensor([[0.00321, 0.4123], [-0.45123, 0.10234]], device="cuda")
+    dx, dw = torch.autograd.grad(logits, (x, w), grad)
+    torch.testing.assert_close(dx, (grad @ w.bfloat16().float()).bfloat16())
+    torch.testing.assert_close(dw, grad.T @ x.float())

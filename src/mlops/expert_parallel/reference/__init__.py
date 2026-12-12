@@ -8,25 +8,29 @@ All arguments are ordinary tensors, including dequantized expert weights.
 import torch
 from torch.nn import functional as F
 
-from ...kernels.router import routed_logits
-
 
 def router_logits(x, weight, *, dtype=torch.float32, form="trainers"):
-    """The router's fp32 logits as the layers form them.
+    """Compute reference logits with ordinary PyTorch operations.
 
-    ``form="trainers"`` (the Quack layers and every local MoE path) is
-    `mlops.kernels.router.routed_logits`: operands at ``x``'s dtype, fp32
-    sums and logits; ``dtype`` is then only the weight's dtype for its
-    gradient. ``form="operands"`` is the earlier form, both operands taken to
-    ``dtype``, which the Transformer Engine layer still uses until its
-    ``route`` adopts the shared helper (its one-line change waits in the
-    plan folder's patches): its tests ask for it explicitly.
+    Both EP backends round CUDA operands to the activation precision and
+    accumulate in FP32. Model that rounding explicitly, keeping a straight-
+    through gradient for the weight at the requested precision. Autograd
+    evaluates the reference derivatives in FP32 before the final casts.
+    The legacy operands form rounds both inputs and the result to ``dtype``.
     """
     if form == "operands":
         return F.linear(x.to(dtype), weight.to(dtype)).float()
     if form != "trainers":
         raise ValueError(f"unknown router form {form!r}")
-    return routed_logits(x, weight, weight_grad_dtype=dtype)
+    precision = (
+        x.dtype
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)
+        else torch.float32
+    )
+    logical = weight.to(dtype).float()
+    operand = weight.to(precision).float()
+    rounded = operand.detach() + (logical - logical.detach())
+    return F.linear(x.float(), rounded)
 
 
 def routing_probabilities(logits, expert_ids, *, renormalize_topk=True):

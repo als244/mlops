@@ -9,7 +9,7 @@ from _bootstrap import initialize_group, select_rank_device
 select_rank_device()
 
 import torch
-from reference_quack import check_router
+from reference_router import check_router
 from torch import distributed as dist
 
 from mlops.expert_parallel.reference import expert_computation
