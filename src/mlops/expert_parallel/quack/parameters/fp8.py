@@ -33,13 +33,36 @@ def _logical_rows(value):
     return value.view(experts, out // 2, 2, inner).transpose(1, 2).reshape(value.shape)
 
 
+@torch.library.custom_op("mlops_ep::quack_quantize_weight", mutates_args=())
+def _quantize_cuda(
+    source: torch.Tensor, interleaved: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep the two Triton launches behind a functional boundary during capture."""
+    from mlops.kernels.quack_moe.quantize_transpose import quantize_weights_fp8
+
+    return quantize_weights_fp8(source, interleave_rows=interleaved)
+
+
+@_quantize_cuda.register_fake
+def _quantize_fake(source, interleaved):
+    experts, out, inner = source.shape
+    return (
+        source.new_empty((experts, out, inner), dtype=torch.float8_e4m3fn),
+        source.new_empty((experts, inner, out), dtype=torch.float8_e4m3fn),
+        source.new_empty((experts, out), dtype=torch.float32),
+        source.new_empty((experts, inner), dtype=torch.float32),
+    )
+
+
 def _quantize_components(source, interleaved):
     """``(data, transposed, scale, transposed_scale)`` of a BF16/FP32 weight:
     the kernels on CUDA, the same equations in tensor ops elsewhere."""
+    if source.ndim == 2:
+        # A single matrix can also be the destination of optimizer publication.
+        components = _quantize_components(source.unsqueeze(0), interleaved)
+        return tuple(t.squeeze(0) for t in components)
     if source.is_cuda:
-        from mlops.kernels.quack_moe.quantize_transpose import quantize_weights_fp8
-
-        return quantize_weights_fp8(source, interleave_rows=interleaved)
+        return _quantize_cuda(source, interleaved)
     value = source.float()
     if interleaved:
         value = _physical_rows(value)

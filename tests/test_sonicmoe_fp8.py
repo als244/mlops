@@ -421,3 +421,22 @@ def test_the_container_round_trips_on_any_device():
     assert container.grad.dtype is torch.bfloat16 and bool((container.grad == 1).all())
     with pytest.raises(ValueError, match="even"):
         QuackFP8Weight.quantize(torch.randn(2, 7, 32), interleaved=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.e4m3
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_compiled_fp8_publication_preserves_both_orientations(interleaved):
+    def update(destination, master):
+        destination.copy_(master)
+
+    master = torch.randn(3, 128, 64, device="cuda")
+    weight = QuackFP8Weight.quantize(torch.zeros_like(master), interleaved=interleaved)
+    compiled = torch.compile(update, fullgraph=True)
+    for values in (master, -2 * master):
+        compiled(weight, values)
+        expected = QuackFP8Weight.quantize(values, interleaved=interleaved)
+        for actual, reference in zip(
+            weight.components(), expected.components(), strict=True
+        ):
+            assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))

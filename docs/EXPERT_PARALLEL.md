@@ -310,11 +310,14 @@ optimizer implementations.
 FP8 parameters also support optimizer publication through
 `compute_weight.copy_(dense_master)`. Dense masters are owned by the caller's
 optimizer, and `dense_master.copy_(compute_weight)` initializes them from the
-compute representation. Quack's `fp8_current` publishes both independently scaled orientations
-with its Triton quantizers (`kernels/quack_moe/quantize_transpose.py::quantize_weights_fp8`:
-the row quantizer and a batched transposing one, at HBM bandwidth). TE weight quantizers expose a mutating custom
-operation over their payloads and scales and call TE's GPU quantization;
-the CPU path supports checkpoint restoration. Publication happens in the
+compute representation. For Quack's `fp8_current`, the functional
+`mlops_ep::quack_quantize_weight` operation returns both orientations and
+their independent scale vectors. Its fake implementation supplies the output
+metadata during full-graph compilation. On CUDA the row and transposing
+Triton kernels process the bank. A single matrix uses an expert axis of
+size one. TE weight quantizers expose a mutating custom operation over
+their payloads and scales and call TE's GPU quantization. The CPU path
+supports checkpoint restoration. Publication happens in the
 optimizer update, outside the MoE forward/backward definition.
 
 The implementation exposes ordinary component tensors through PyTorch's tensor
