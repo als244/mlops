@@ -4,8 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-# Key tile for the two-query product on each tuned architecture.
-_QUERY_PAIR_TILES = {(9, 0): 32}
+_HOPPER = (9, 0)
 
 
 @triton.jit
@@ -349,10 +348,10 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     # coefficient buffer, filled by the query pass immediately afterwards.
     pairs = coeff if pair is not None else None
     query_pairs = None
-    pair_tile = _QUERY_PAIR_TILES.get(capability)
+    kv_reduce = None
     if (
         pair is not None
-        and pair_tile is not None
+        and capability == _HOPPER
         and q.dtype == torch.bfloat16
         and dq.is_contiguous()
         and tokens * heads * width <= 2**31
@@ -364,6 +363,11 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
         from .selected_query_pairs import PAIR_PITCH, query_pair_kernel
 
         query_pairs = query_pair_kernel(q.device)
+        # The warp kernel loads eight consecutive BF16 values per lane.
+        if q.data_ptr() % 16 == 0 and grad.data_ptr() % 16 == 0:
+            from .selected_kv_hopper import kv_kernel
+
+            kv_reduce = kv_kernel(q.device)
         # The union needs WINDOW * PAIR_PITCH INT32 words per batch.
         # One BF16 dQ row holds 2,048 words. Borrow the last 1,056 rows
         # only while disjoint from this window. The ordinary kernel fills
@@ -448,13 +452,34 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             count,
             block_size,
             window,
-            pair_tile if paired else 32,
+            32,
             narrow and not paired,
             PAIR_PITCH if paired else 0,
             num_warps=2 if paired or narrow else 4,
             num_stages=3,
         )
         max_jobs = min(rows * count, bins) + triton.cdiv(rows * count, per_job)
+        if kv_reduce is not None:
+            kv_reduce(
+                grid=(max_jobs, groups, batch),
+                block=(128, 1, 1),
+                args=[
+                    q,
+                    grad,
+                    coeff,
+                    counts,
+                    ends,
+                    job_ends,
+                    jobs,
+                    members,
+                    dk,
+                    dv,
+                    first,
+                    tokens,
+                    per_job,
+                ],
+            )
+            continue
         _selected_gqa_backward_kv[(max_jobs, groups, batch)](
             q,
             grad,

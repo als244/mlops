@@ -121,11 +121,16 @@ from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
    and normalizers even across packed document boundaries. Repeats keep
    their original multiplicities. The second query can sum its dQ terms
    in a different order, so expect small rounding differences.
-4. `_selected_gqa_backward_kv` reads each query and upstream gradient once
-   per record. A pair uses all eight columns of the same product. A single
-   shifted block can reach up to seven physical keys. Each job reduces up
-   to 64 records in FP32 before atomically adding the key and value gradients.
-   The original per-slot coefficients preserve multiplicity and causal tails.
+4. The KV reduction reads the query and upstream gradient once per record.
+   A pair uses all eight columns of the same product. A shifted singleton
+   contributes to four columns at its original offset. Each job reduces
+   up to 64 records in FP32 before atomically adding the key and value
+   gradients. The original per-slot coefficients preserve multiplicity
+   and causal tails. For the SM90 geometry above, 16-byte aligned queries
+   and output gradients use `mlops_selected_gqa_backward_kv`. Four warps
+   each handle 64 features. Each warp transposes two records in registers
+   to feed the 16-wide BF16 product, then uses shared memory to coalesce
+   the final FP32 writes. Other layouts use `_selected_gqa_backward_kv`.
 
 Per batch element, a full window's coefficient tile occupies 256.5 MiB and
 its membership list occupies about 4 MiB. At 256K the direct job map adds
@@ -137,10 +142,9 @@ A full window borrows 8.25 MiB from the last 1,056 unwritten dQ rows.
 Windows overlapping those rows use the single-query product and finish
 writing dQ. Each batch element uses its own workspace.
 
-Other start layouts and builds without runtime CUDA
-compilation group individual selections. Archived grouped graphs retain
-their prefix search and allocation contract.
-Other CUDA geometries use
+Other start layouts and builds without runtime CUDA compilation group
+individual selections. Archived grouped graphs retain their prefix search
+and allocation contract. Other CUDA geometries use
 `mlops_selected_block_gqa_backward`, which accumulates FP32 gradients by
 query. PyTorch provides the CPU and FP32 attention path.
 

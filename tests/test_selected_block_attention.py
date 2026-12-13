@@ -363,17 +363,16 @@ def test_query_pairs_preserve_all_slots_including_collisions_and_duplicates():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_paired_backward_against_explicit_pytorch_attention(monkeypatch):
+@pytest.mark.parametrize("grad_offset", [0, 1], ids=["aligned", "unaligned"])
+def test_paired_backward_against_explicit_pytorch_attention(monkeypatch, grad_offset):
     from mlops.kernels import selected_attention_backward as backward
     from mlops.kernels.selected_query_pairs import query_pair_kernel
 
     device = torch.device("cuda", torch.cuda.current_device())
     if query_pair_kernel(device) is None:
         pytest.skip("runtime CUDA compilation unavailable")
-    # Exercise the paired product even on machines that prefer a narrower tile.
-    monkeypatch.setitem(
-        backward._QUERY_PAIR_TILES, torch.cuda.get_device_capability(), 32
-    )
+    # Exercise both Hopper kernels on GPUs that default to the narrow tile.
+    monkeypatch.setattr(backward, "_HOPPER", torch.cuda.get_device_capability())
     torch.manual_seed(532)
     batch, tokens = 2, 4097
     q, k, v = [
@@ -389,7 +388,10 @@ def test_paired_backward_against_explicit_pytorch_attention(monkeypatch):
     selected[:, ::37] = -1
     starts = torch.full((batch, tokens, 513), -1, device=device, dtype=torch.int32)
     starts[:, :, [0, 1, 27, 401, 511, 512]] = selected.int()
-    grad = torch.randn_like(q)
+    # The vectorized KV loads require a 16-byte base. Even a contiguous
+    # tensor can have a storage offset that makes those loads invalid.
+    storage = torch.randn(q.numel() + grad_offset, device=device, dtype=q.dtype)
+    grad = storage[grad_offset:].view_as(q)
     out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
     actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
 

@@ -1,0 +1,138 @@
+"""Hopper reduction of the eight-key jobs produced by grouped GQA backward."""
+
+from functools import cache
+
+import torch
+
+# Each warp owns 64 features of eight physical keys. Two records supply
+# 2 x 8 query heads, exactly the contraction dimension of one BF16 MMA.
+_SOURCE = r"""
+constexpr int Slots = 513, Window = 2048, Heads = 16, Width = 256, Groups = 2;
+constexpr int Features = 64, Warps = Width / Features;
+
+__device__ __forceinline__ unsigned transpose(unsigned x) {
+    unsigned y;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
+__device__ __forceinline__ void product(
+    float* dst, unsigned a, unsigned b, unsigned c, unsigned d, unsigned x, unsigned y
+) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(dst[0]), "+f"(dst[1]), "+f"(dst[2]), "+f"(dst[3])
+        : "r"(transpose(a)), "r"(transpose(b)), "r"(transpose(c)), "r"(transpose(d)),
+          "r"(x), "r"(y));
+}
+
+struct Record {
+    uint4 q[2], grad[2];
+    uint2 weights;
+};
+
+__device__ __forceinline__ Record read_record(
+    const unsigned* q, const unsigned* grad, const unsigned* coeff,
+    int member, int first, int group, int feature, int key, int h, bool valid
+) {
+    // A second slot >= Slots encodes the shift of a single four-key block.
+    int row = member >> 20, left = (member >> 10) & 1023, right = member & 1023;
+    bool paired = right < Slots;
+    int col = paired ? key : key - (right - Slots);
+    int slot = (paired && key >= 4) ? right : left;
+    int w = (((row * Slots + slot) * Groups + group) * 4 + (col & 3)) * 8 + 2 * h;
+    Record r;
+    r.weights = (valid && (paired || unsigned(col) < 4))
+        ? *reinterpret_cast<const uint2*>(coeff + w) : make_uint2(0, 0);
+
+    // Four lanes read a contiguous strip of 32 features for one head.
+    // The in-register transpose below turns that head into the MMA K axis.
+    int head = ((first + row) * Heads + group * 8 + key);
+    int offset = (head * Width + feature + 8 * h) / 2;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        r.q[i] = *reinterpret_cast<const uint4*>(q + offset + 16 * i);
+        r.grad[i] = *reinterpret_cast<const uint4*>(grad + offset + 16 * i);
+    }
+    return r;
+}
+
+__global__ void mlops_selected_gqa_backward_kv(
+    const unsigned* q, const unsigned* grad, const unsigned* coeff,
+    const int* counts, const int* ends, const int* job_ends, const int* jobs,
+    const int* members, float* dk, float* dv, int first, int tokens, int per_job
+) {
+    int job = blockIdx.x, group = blockIdx.y, batch = blockIdx.z;
+    int bins = (tokens + 3) / 4;
+    job_ends += 1LL * batch * bins;
+    if (job >= job_ends[bins - 1]) return;
+
+    int stride = bins + (Window * Slots + per_job - 1) / per_job;
+    int bin = jobs[1LL * batch * stride + job];
+    int count = counts[1LL * batch * bins + bin];
+    int start = (job - job_ends[bin] + (count + per_job - 1) / per_job) * per_job;
+    int begin = ends[1LL * batch * bins + bin] - count + start;
+    int n = min(per_job, count - start);
+    members += 1LL * batch * Window * Slots + begin;
+    coeff += 1LL * batch * Window * Slots * Groups * 4 * 8;
+    q += 1LL * batch * tokens * Heads * Width / 2;
+    grad += 1LL * batch * tokens * Heads * Width / 2;
+    dk += 1LL * batch * tokens * Groups * Width;
+    dv += 1LL * batch * tokens * Groups * Width;
+
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int key = lane >> 2, h = lane & 3, feature = warp * Features;
+    float x[2][8] = {}, y[2][8] = {};
+    #pragma unroll 1
+    for (int i = 0; i < n; i += 2) {
+        int u = members[i], v = i + 1 < n ? members[i + 1] : u;
+        Record a = read_record(q, grad, coeff, u, first, group, feature, key, h, true);
+        Record b = read_record(q, grad, coeff, v, first, group, feature, key, h, i+1 < n);
+        // Each INT32 holds a probability in its low half and dS in its high half.
+        unsigned ds0 = __byte_perm(a.weights.x, a.weights.y, 0x7632);
+        unsigned ds1 = __byte_perm(b.weights.x, b.weights.y, 0x7632);
+        unsigned p0 = __byte_perm(a.weights.x, a.weights.y, 0x5410);
+        unsigned p1 = __byte_perm(b.weights.x, b.weights.y, 0x5410);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            product(x[j], a.q[j].x, a.q[j].y, b.q[j].x, b.q[j].y, ds0, ds1);
+            product(x[j]+4, a.q[j].z, a.q[j].w, b.q[j].z, b.q[j].w, ds0, ds1);
+            product(y[j], a.grad[j].x, a.grad[j].y, b.grad[j].x, b.grad[j].y, p0, p1);
+            product(y[j]+4, a.grad[j].z, a.grad[j].w, b.grad[j].z, b.grad[j].w, p0, p1);
+        }
+    }
+
+    // Transpose the accumulator fragments to contiguous FP32 atomic writes.
+    // XOR the key into the column to keep each warp's stores in distinct banks.
+    __shared__ float tile[Warps][2][8][Features];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            int row = 2 * h + (l & 1);
+            int col = 32 * j + 8 * (key / 2) + (key & 1) + (l & 6);
+            tile[warp][0][row][col ^ (row & 6)] = x[j][l];
+            tile[warp][1][row][col ^ (row & 6)] = y[j][l];
+        }
+    }
+    __syncwarp();
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int row = 0; row < 8; ++row) {
+            int col = 32 * j + lane;
+            int addr = ((bin * 4 + row) * Groups + group) * Width + feature + col;
+            if (bin * 4 + row < tokens) {
+                atomicAdd(dk + addr, tile[warp][0][row][col ^ (row & 6)]);
+                atomicAdd(dv + addr, tile[warp][1][row][col ^ (row & 6)]);
+            }
+        }
+    }
+}
+"""
+
+
+@cache
+def kv_kernel(device):
+    with torch.cuda.device(device):
+        return torch.cuda._compile_kernel(_SOURCE, "mlops_selected_gqa_backward_kv")
