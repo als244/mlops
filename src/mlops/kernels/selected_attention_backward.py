@@ -303,7 +303,7 @@ def _selected_gqa_backward_kv(
 
 
 def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs=True):
-    """Compute dQ by query and reduce dK/dV over at most 64 records per job."""
+    """Compute dQ by query and reduce dK/dV in bounded jobs by physical key."""
     if block_size != 4:
         raise ValueError("grouped KV reduction requires four-key blocks")
     batch, tokens, heads, width = q.shape
@@ -311,7 +311,6 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     count = starts.shape[-1]
     window = min(tokens, 2048)
     bins = triton.cdiv(tokens, block_size)
-    per_job = 64
     dq = torch.empty_like(q)
     dk = torch.zeros_like(k, dtype=torch.float32)
     dv = torch.zeros_like(dk)
@@ -323,14 +322,6 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     members = torch.empty((batch, window, count), device=q.device, dtype=torch.int32)
     counts = torch.empty((batch, bins), device=q.device, dtype=torch.int32)
     cursor = torch.empty_like(counts)
-    # At most one partially filled job per bin, plus the full jobs.
-    jobs = None
-    if direct_jobs:
-        jobs = torch.empty(
-            (batch, bins + triton.cdiv(window * count, per_job)),
-            dtype=torch.int32,
-            device=q.device,
-        )
     capability = torch.cuda.get_device_capability(q.device)
     narrow = heads // groups == 8 and capability in ((8, 6), (12, 0))
     # The archived operator and other selection layouts keep their format.
@@ -349,6 +340,7 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     pairs = coeff if pair is not None else None
     query_pairs = None
     kv_reduce = None
+    pack = None
     if (
         pair is not None
         and capability == _HOPPER
@@ -365,15 +357,31 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
         query_pairs = query_pair_kernel(q.device)
         # The warp kernel loads eight consecutive BF16 values per lane.
         if q.data_ptr() % 16 == 0 and grad.data_ptr() % 16 == 0:
-            from .selected_kv_hopper import kv_kernel
+            from .selected_kv_hopper import kv_kernel, pack_kernel
 
             kv_reduce = kv_kernel(q.device)
+            # After the query pass the pair metadata is dead. Reuse
+            # unwritten dQ rows for one window each of Q and dO, with
+            # the original batch stride. The last windows read Q/dO in place.
+            if tokens >= 3 * window:
+                pack = pack_kernel(q.device)
+                packed_kv = kv_kernel(q.device, packed=True)
+                packed_inputs = dq[:, -2 * window :]
         # The union needs WINDOW * PAIR_PITCH INT32 words per batch.
         # One BF16 dQ row holds 2,048 words. Borrow the last 1,056 rows
         # only while disjoint from this window. The ordinary kernel fills
         # every borrowed row before dQ is returned. No extra allocation.
         scratch_rows = triton.cdiv(window * PAIR_PITCH, heads * width // 2)
         scratch = dq[:, -scratch_rows:].view(torch.int32)
+    per_job = 128 if kv_reduce is not None else 64
+    # At most one partially filled job per bin, plus the full jobs.
+    jobs = None
+    if direct_jobs:
+        jobs = torch.empty(
+            (batch, bins + triton.cdiv(window * count, per_job)),
+            dtype=torch.int32,
+            device=q.device,
+        )
     for first in range(0, tokens, window):
         rows = min(window, tokens - first)
         grid = (triton.cdiv(rows * count, 256), batch)
@@ -460,11 +468,19 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
         )
         max_jobs = min(rows * count, bins) + triton.cdiv(rows * count, per_job)
         if kv_reduce is not None:
-            kv_reduce(
+            packed = pack is not None and first + rows <= tokens - 2 * window
+            if packed:
+                pack(
+                    grid=(rows, groups, batch),
+                    block=(128, 1, 1),
+                    args=[q, grad, packed_inputs, first, tokens],
+                )
+            reduce_kv = packed_kv if packed else kv_reduce
+            reduce_kv(
                 grid=(max_jobs, groups, batch),
                 block=(128, 1, 1),
                 args=[
-                    q,
+                    packed_inputs if packed else q,
                     grad,
                     coeff,
                     counts,

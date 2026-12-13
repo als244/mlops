@@ -121,26 +121,36 @@ from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
    and normalizers even across packed document boundaries. Repeats keep
    their original multiplicities. The second query can sum its dQ terms
    in a different order, so expect small rounding differences.
-4. The KV reduction reads the query and upstream gradient once per record.
-   A pair uses all eight columns of the same product. A shifted singleton
-   contributes to four columns at its original offset. Each job reduces
-   up to 64 records in FP32 before atomically adding the key and value
-   gradients. The original per-slot coefficients preserve multiplicity
-   and causal tails. For the SM90 geometry above, 16-byte aligned queries
-   and output gradients use `mlops_selected_gqa_backward_kv`. Four warps
-   each handle 64 features. Each warp transposes two records in registers
-   to feed the 16-wide BF16 product, then uses shared memory to coalesce
-   the final FP32 writes. Other layouts use `_selected_gqa_backward_kv`.
+4. The KV reduction combines two records at a time. A pair uses all eight
+   columns of the same product. A shifted singleton contributes to four
+   columns at its original offset. The original per-slot coefficients
+   preserve multiplicity and causal tails. On SM90 with 16-byte aligned
+   queries and output gradients, `mlops_pack_selected_kv_inputs` groups
+   both operands by KV head and transposes them once per query into the
+   order expected by the tensor cores. The same query can then feed
+   hundreds of records without repeating the transpose.
+5. In `mlops_selected_gqa_backward_kv`, four warps each handle 64 features
+   of eight keys. Each job accumulates up to 128 records in FP32 before
+   Hopper bulk reduction adds each 1 KiB gradient row from shared memory
+   to dK or dV. Other layouts use `_selected_gqa_backward_kv` with up to
+   64 records and scalar atomic adds. Different job sizes can change the
+   order of FP32 accumulation.
 
 Per batch element, a full window's coefficient tile occupies 256.5 MiB and
 its membership list occupies about 4 MiB. At 256K the direct job map adds
-320.125 KiB. These buffers are reused across windows. Pair tags occupy the
-start of the coefficient tile until scatter completes, so pairing adds no
-global workspace. The SM90 query pairs use two aligned arrays of 1,056
-INT32 words per pair, including original slot indices and the union length.
-A full window borrows 8.25 MiB from the last 1,056 unwritten dQ rows.
-Windows overlapping those rows use the single-query product and finish
-writing dQ. Each batch element uses its own workspace.
+288.0625 KiB for 128-record jobs or 320.125 KiB for 64-record jobs.
+These buffers are reused across windows. Pair tags occupy the start of the
+coefficient tile until scatter completes, so pairing adds no global workspace.
+
+The SM90 query pairs use two aligned arrays of 1,056 INT32 words per pair,
+including original slot indices and the union length. A full window borrows
+8.25 MiB from the last 1,056 unwritten dQ rows. After dQ consumes the pair
+metadata, packing Q and dO can reuse that storage as part of the last 4,096
+dQ rows (32 MiB per batch element). Each optimization checks separately
+that its scratch rows lie entirely after the current window. As the window
+reaches those rows, backward uses the single-query product or transposes
+the original inputs in registers, as appropriate. The final windows write
+all remaining dQ rows before returning.
 
 Other start layouts and builds without runtime CUDA compilation group
 individual selections. Archived grouped graphs retain their prefix search

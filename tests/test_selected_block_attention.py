@@ -1,5 +1,7 @@
 """Selected block GQA against dense masked SDPA and explicit index scoring."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -363,24 +365,38 @@ def test_query_pairs_preserve_all_slots_including_collisions_and_duplicates():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("grad_offset", [0, 1], ids=["aligned", "unaligned"])
-def test_paired_backward_against_explicit_pytorch_attention(monkeypatch, grad_offset):
+@pytest.mark.parametrize(
+    ("tokens", "grad_offset"),
+    [(4097, 0), (4097, 1), (8193, 0), (8193, 1)],
+    ids=["aligned", "unaligned", "packed", "unaligned-long"],
+)
+def test_paired_backward_against_explicit_pytorch_attention(
+    monkeypatch, tokens, grad_offset
+):
     from mlops.kernels import selected_attention_backward as backward
+    from mlops.kernels import selected_kv_hopper
     from mlops.kernels.selected_query_pairs import query_pair_kernel
 
     device = torch.device("cuda", torch.cuda.current_device())
     if query_pair_kernel(device) is None:
         pytest.skip("runtime CUDA compilation unavailable")
-    # Exercise both Hopper kernels on GPUs that default to the narrow tile.
-    monkeypatch.setattr(backward, "_HOPPER", torch.cuda.get_device_capability())
+    # Force the Hopper specialization only where bulk reductions are legal.
+    capability = torch.cuda.get_device_capability()
+    if capability >= (9, 0):
+        monkeypatch.setattr(backward, "_HOPPER", capability)
+        pack = Mock(wraps=selected_kv_hopper.pack_kernel(device))
+        monkeypatch.setattr(selected_kv_hopper, "pack_kernel", lambda _: pack)
     torch.manual_seed(532)
-    batch, tokens = 2, 4097
+    # At 8193 tokens, two windows pack into the dQ tail, two overlap
+    # it, and one is partial. Batch 1 checks the noncompact scratch stride.
+    batch = 2
     q, k, v = [
         torch.randn(batch, tokens, h, 256, device=device, dtype=torch.bfloat16)
         for h in (16, 2, 2)
     ]
     row = torch.arange(tokens, device=device).expand(batch, -1)
-    begin = torch.where(row < 1037, 0, 1037)
+    # Bound the number of queries accumulating into a document's first keys.
+    begin = row - row % 1037 if tokens > 4097 else torch.where(row < 1037, 0, 1037)
     tail = row - (row - begin) % 4
     selected = torch.stack((tail, begin, begin + 4, begin, row + 1, tail - 4), -1)
     selected = selected.masked_fill(selected < begin[..., None], -1)
@@ -394,6 +410,14 @@ def test_paired_backward_against_explicit_pytorch_attention(monkeypatch, grad_of
     grad = storage[grad_offset:].view_as(q)
     out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
     actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
+
+    if capability >= (9, 0):
+        calls = [call.kwargs["args"] for call in pack.call_args_list]
+        expected_windows = [0, 2048] if tokens == 8193 and not grad_offset else []
+        assert [first for _, _, _, first, _ in calls] == expected_windows
+        for _, _, scratch, _, _ in calls:
+            assert scratch.data_ptr() == actual[0][:, -4096:].data_ptr()
+            assert scratch.stride(0) == actual[0].stride(0)
 
     # Explicitly gather all four keys of every selected slot, including
     # repeats. The two members can straddle a document boundary.
