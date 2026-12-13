@@ -227,7 +227,8 @@ def test_selection_orders_every_requested_rank(pools, keep, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_grouped_kv_backward_preserves_block_multiplicity_and_packing():
+@pytest.mark.parametrize("slots", [4, 513])
+def test_grouped_kv_backward_preserves_block_multiplicity_and_packing(slots):
     from mlops.kernels.selected_attention_backward import grouped_backward
 
     torch.manual_seed(418)
@@ -240,6 +241,12 @@ def test_grouped_kv_backward_preserves_block_multiplicity_and_packing():
     split = torch.tensor([[27], [34]], device="cuda")
     begin = torch.where(row < split, 0, split)
     starts = torch.stack((begin, row - (row - begin) % block, begin, row + 1), -1).int()
+    if slots == 513:
+        # Exercise a real pair, a repeated half, a causal tail, and unaligned
+        # document starts. Slot 512 must also fit the packed member record.
+        starts = F.pad(starts, (0, slots - 4), value=-1)
+        starts[..., 512] = begin + 4
+        starts[..., 511] = begin
     starts[:, ::11] = -1
     grad = torch.randn_like(q)
     actual, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, block)
@@ -287,6 +294,8 @@ def test_long_grouped_backward_uses_saved_selection_across_query_windows():
     row = torch.arange(tokens, device="cuda", dtype=torch.int32)
     starts = torch.full((1, tokens, 513), -1, dtype=torch.int32, device="cuda")
     starts[0, :, :3] = torch.stack((row % 13, row - row % 4, row % 13), -1)
+    starts[0, :, -2] = 4
+    starts[0, :, -1] = 0
     grad = torch.randn_like(q)
 
     def vjp(q, k, v, starts, grad):
@@ -309,6 +318,59 @@ def test_long_grouped_backward_uses_saved_selection_across_query_windows():
     for result in (actual, archived):
         for got, want in zip(result, reference, strict=True):
             assert (got.float() - want.float()).norm() / want.float().norm() < 0.001
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_adjacent_blocks_pair_once_and_keep_unaligned_starts_and_duplicates():
+    from mlops.kernels.selected_block_pairs import pair_kernel
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernel = pair_kernel(device)
+    if kernel is None:
+        pytest.skip("runtime CUDA compilation unavailable")
+    starts = torch.full((2, 21, 513), -1, device=device, dtype=torch.int32)
+    starts[0, 19, :6] = torch.tensor([0, 4, 0, 4, 3, 20], device=device)
+    starts[0, 19, 512] = 0
+    starts[1, 20, :3] = torch.tensor([12, 8, 15], device=device)
+    counts = torch.zeros((2, 6), device=device, dtype=torch.int32)
+    # A short last window still uses the full window stride between batches.
+    pairs = torch.full((2, 5, 513), -2, device=device, dtype=torch.int32)
+    kernel(
+        grid=(2, 2, 1),
+        block=(256, 1, 1),
+        args=[starts, counts, pairs, 19, 21, 6, 5],
+    )
+    assert counts.tolist() == [[4, 1, 0, 0, 0, 0], [0, 0, 1, 1, 0, 0]]
+    assert pairs[0, 0, :6].tolist() == [513, 513, 513, -1, 516, -1]
+    assert pairs[0, 0, 512].item() == 3
+    assert pairs[1, 1, :3].tolist() == [-1, 0, 516]
+    assert (pairs[:, 2:] == -2).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_colliding_candidates_cannot_pair_unrelated_keys():
+    from mlops.kernels.selected_block_pairs import pair_kernel
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernel = pair_kernel(device)
+    if kernel is None:
+        pytest.skip("runtime CUDA compilation unavailable")
+    # Eight-key groups 2 and 2586 both hash to bucket 966. The two
+    # highest slot indices belong to different groups.
+    tokens = 20693
+    starts = torch.empty((1, tokens, 513), device=device, dtype=torch.int32)
+    starts[0, -1].fill_(-1)
+    starts[0, -1, :4] = torch.tensor([16, 20692, 20, 20688], device=device)
+    bins = (tokens + 3) // 4
+    counts = torch.zeros((1, bins), device=device, dtype=torch.int32)
+    pairs = torch.empty_like(starts[:, :1])
+    kernel(
+        grid=(1, 1, 1),
+        block=(256, 1, 1),
+        args=[starts, counts, pairs, tokens - 1, tokens, bins, 1],
+    )
+    assert counts.sum().item() == 4
+    assert pairs[0, 0, :4].tolist() == [513] * 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

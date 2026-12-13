@@ -25,13 +25,16 @@ def _selected_gqa_backward_queries(
     BLOCK: tl.constexpr,
     WINDOW: tl.constexpr,
     KEY_TILE: tl.constexpr,
+    NARROW: tl.constexpr,
 ):
     local = tl.program_id(0)
     token = first + local
     group = tl.program_id(1)
     batch = tl.program_id(2).to(tl.int64)
     ratio: tl.constexpr = H // G
-    head = tl.arange(0, 16)
+    # With eight query heads, transposing the products avoids eight
+    # padded rows. The wider four-warp tile wins on Hopper.
+    head = tl.arange(0, 8 if NARROW else 16)
     feature = tl.arange(0, D)
     key_lane = tl.arange(0, KEY_TILE)
     active = head < ratio
@@ -42,7 +45,10 @@ def _selected_gqa_backward_queries(
     out = tl.load(OUT + q_offset, active[:, None], 0)
     delta = tl.sum(grad.to(tl.float32) * out.to(tl.float32), 1)
     lse = tl.load(LSE + q_row, active, float("inf"))
-    dq = tl.zeros((16, D), tl.float32)
+    if NARROW:
+        dq = tl.zeros((D, 8), tl.float32)
+    else:
+        dq = tl.zeros((16, D), tl.float32)
     starts = STARTS + (batch * T + token) * COUNT
     for tile in range(tl.cdiv(COUNT * BLOCK, KEY_TILE)):
         column = tile * KEY_TILE + key_lane
@@ -52,13 +58,22 @@ def _selected_gqa_backward_queries(
         kv_offset = (((batch * T + row) * G + group) * D)[:, None] + feature[None, :]
         k = tl.load(K + kv_offset, valid[:, None], 0)
         v = tl.load(V + kv_offset, valid[:, None], 0)
-        score = tl.dot(q, tl.trans(k)) * (D**-0.5)
+        if NARROW:
+            score = tl.trans(tl.dot(k, tl.trans(q))) * (D**-0.5)
+        else:
+            score = tl.dot(q, tl.trans(k)) * (D**-0.5)
         p = tl.where(
             active[:, None] & valid[None, :], tl.exp(score - lse[:, None]), 0.0
         )
-        dp = tl.dot(grad, tl.trans(v))
+        if NARROW:
+            dp = tl.trans(tl.dot(v, tl.trans(grad)))
+        else:
+            dp = tl.dot(grad, tl.trans(v))
         ds = (p * (dp - delta[:, None]) * (D**-0.5)).to(q.dtype)
-        dq += tl.dot(ds, k)
+        if NARROW:
+            dq += tl.dot(tl.trans(k), tl.trans(ds))
+        else:
+            dq += tl.dot(ds, k)
         # The two KV GEMMs need the same rounded operands as the query GEMM.
         # Pack both 16-bit values in one coalesced store for the KV pass.
         slot = ((batch * WINDOW + local) * COUNT + column // BLOCK) * G + group
@@ -70,7 +85,10 @@ def _selected_gqa_backward_queries(
             (ds_bits << 16) | p_bits,
             active[:, None] & (column[None, :] < COUNT * BLOCK),
         )
-    tl.store(DQ + q_offset, dq, active[:, None])
+    if NARROW:
+        tl.store(DQ + q_offset, tl.trans(dq), active[:, None])
+    else:
+        tl.store(DQ + q_offset, dq, active[:, None])
 
 
 @triton.jit
@@ -82,6 +100,7 @@ def _selected_gqa_backward_group_starts(
     MEMBERS,
     JOB_ENDS,
     JOBS,
+    PAIRS,
     PER_JOB: tl.constexpr,
     first,
     rows,
@@ -100,6 +119,11 @@ def _selected_gqa_backward_group_starts(
     valid = (start >= 0) & (start <= first + slot // COUNT)
     key_bin = batch * tl.cdiv(T, BLOCK) + tl.maximum(start, 0) // BLOCK
     if SCATTER:
+        if PAIRS is not None:
+            other = tl.load(
+                PAIRS + batch * WINDOW * COUNT + slot, slot < rows * COUNT, -1
+            )
+            valid = valid & (other >= 0)
         begin = tl.load(ENDS + key_bin, valid, 0) - tl.load(COUNTS + key_bin, valid, 0)
         offset = tl.atomic_add(CURSOR + key_bin, 1, valid, sem="relaxed")
         if JOBS is not None:
@@ -115,7 +139,12 @@ def _selected_gqa_backward_group_starts(
                 JOBS + addr, (key_bin - batch * tl.cdiv(T, BLOCK)).to(tl.int32), lead
             )
         # With packed documents a start can be unaligned within its physical bin.
-        member = slot * BLOCK + start % BLOCK
+        if PAIRS is not None:
+            # 11 bits for a query within a window, 10 each for the two
+            # selection slots. A singleton encodes COUNT + shift instead.
+            member = ((slot // COUNT) << 20) | ((slot % COUNT) << 10) | other
+        else:
+            member = slot * BLOCK + start % BLOCK
         tl.store(MEMBERS + batch * WINDOW * COUNT + begin + offset, member, valid)
     else:
         tl.atomic_add(COUNTS + key_bin, 1, valid, sem="relaxed")
@@ -144,6 +173,7 @@ def _selected_gqa_backward_kv(
     QUERIES: tl.constexpr,
     PER_JOB: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
+    PAIRED: tl.constexpr,
 ):
     job = tl.program_id(0)
     group = tl.program_id(1)
@@ -169,7 +199,7 @@ def _selected_gqa_backward_kv(
         first_job = tl.load(ends + key_bin) - tl.cdiv(count, PER_JOB)
         first_member = (job - first_job) * PER_JOB
         head = tl.arange(0, QUERIES * ratio)
-        # Four-key blocks cover at most seven physical keys after shifting.
+        # An aligned pair uses the full tile. A shifted singleton uses up to seven keys.
         # Put that axis on the eight-wide N side of the tensor-core product.
         key = tl.arange(0, 8)
         feature = tl.arange(0, D)
@@ -181,32 +211,51 @@ def _selected_gqa_backward_kv(
             record = tl.load(
                 MEMBERS + batch * WINDOW * COUNT + begin + member, valid, 0
             )
-            slot = record // BLOCK
-            row = (batch * T + first + slot // COUNT) * H + group * ratio + head % ratio
+            if PAIRED:
+                query = record >> 20
+                left = (record >> 10) & 1023
+                other = record & 1023
+            else:
+                slot = record // BLOCK
+                query = slot // COUNT
+            row = (batch * T + first + query) * H + group * ratio + head % ratio
             offset = row[:, None] * D + feature[None, :]
             q = tl.load(Q + offset, valid[:, None], 0)
             grad = tl.load(GRAD + offset, valid[:, None], 0)
-            lane = key[:, None] - (record % BLOCK)[None, :]
-            base = ((batch * WINDOW * COUNT + slot) * G + group) * BLOCK * ratio
-            packed = tl.load(
-                COEFF + (base + head % ratio)[None, :] + lane * ratio,
-                valid[None, :] & (lane >= 0) & (lane < BLOCK),
-                0,
-            ).to(tl.uint32)
+            if PAIRED:
+                paired = other < COUNT
+                shift = tl.where(paired, 0, other - COUNT)
+                lane = key[:, None] - shift[None, :]
+                use_right = (key[:, None] >= BLOCK) & paired[None, :]
+                index = tl.where(use_right, other[None, :], left[None, :])
+                base = ((batch * WINDOW + query) * COUNT * G + group) * BLOCK * ratio
+                offset = (
+                    (base + head % ratio)[None, :]
+                    + index * G * BLOCK * ratio
+                    + (lane % BLOCK) * ratio
+                )
+                live = paired[None, :] | ((lane >= 0) & (lane < BLOCK))
+            else:
+                lane = key[:, None] - (record % BLOCK)[None, :]
+                base = ((batch * WINDOW * COUNT + slot) * G + group) * BLOCK * ratio
+                offset = (base + head % ratio)[None, :] + lane * ratio
+                live = (lane >= 0) & (lane < BLOCK)
+            packed = tl.load(COEFF + offset, valid[None, :] & live, 0).to(tl.uint32)
             ds = (packed >> 16).to(tl.uint16).to(q.dtype, bitcast=True)
             p = packed.to(tl.uint16).to(q.dtype, bitcast=True)
             dk += tl.dot(tl.trans(q), tl.trans(ds))
             dv += tl.dot(tl.trans(grad), tl.trans(p))
         row = key_bin * BLOCK + key
-        # Shifted starts from this bin cover at most 2 * BLOCK - 1 physical keys.
-        valid = (key < 2 * BLOCK - 1) & (row < T)
+        valid = row < T
+        if not PAIRED:
+            valid = valid & (key < 2 * BLOCK - 1)
         offset = (((batch * T + row) * G + group) * D)[:, None] + feature[None, :]
         tl.atomic_add(DK + offset, tl.trans(dk), valid[:, None], sem="relaxed")
         tl.atomic_add(DV + offset, tl.trans(dv), valid[:, None], sem="relaxed")
 
 
 def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs=True):
-    """Compute dQ by query and reduce dK/dV over at most 64 selected blocks per job."""
+    """Compute dQ by query and reduce dK/dV over at most 64 records per job."""
     if block_size != 4:
         raise ValueError("grouped KV reduction requires four-key blocks")
     batch, tokens, heads, width = q.shape
@@ -234,11 +283,74 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             dtype=torch.int32,
             device=q.device,
         )
+    capability = torch.cuda.get_device_capability(q.device)
+    narrow = heads // groups == 8 and capability in ((8, 6), (12, 0))
+    # The archived operator and other selection layouts keep their format.
+    pair = None
+    if (
+        direct_jobs
+        and count == 513
+        and starts.dtype == torch.int32
+        and starts.is_contiguous()
+    ):
+        from .selected_block_pairs import pair_kernel
+
+        pair = pair_kernel(q.device)
+    # The pair tags die at the scatter. Reuse the first part of the
+    # coefficient buffer, filled by the query pass immediately afterwards.
+    pairs = coeff if pair is not None else None
     for first in range(0, tokens, window):
         rows = min(window, tokens - first)
         grid = (triton.cdiv(rows * count, 256), batch)
         counts.zero_()
         cursor.zero_()
+        if pair is not None:
+            pair(
+                grid=(rows, batch, 1),
+                block=(256, 1, 1),
+                args=[starts, counts, pairs, first, tokens, bins, window],
+            )
+        else:
+            _selected_gqa_backward_group_starts[grid](
+                starts,
+                counts,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                per_job,
+                first,
+                rows,
+                tokens,
+                count,
+                block_size,
+                window,
+                False,
+                256,
+            )
+        ends = counts.cumsum(1, dtype=torch.int32)
+        job_ends = ((counts + per_job - 1) // per_job).cumsum(1, dtype=torch.int32)
+        _selected_gqa_backward_group_starts[grid](
+            starts,
+            counts,
+            ends,
+            cursor,
+            members,
+            job_ends,
+            jobs,
+            pairs,
+            per_job,
+            first,
+            rows,
+            tokens,
+            count,
+            block_size,
+            window,
+            True,
+            256,
+        )
         _selected_gqa_backward_queries[(rows, groups, batch)](
             q,
             k,
@@ -258,45 +370,9 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             block_size,
             window,
             32,
-            num_warps=4,
-        )
-        _selected_gqa_backward_group_starts[grid](
-            starts,
-            counts,
-            None,
-            None,
-            None,
-            None,
-            None,
-            per_job,
-            first,
-            rows,
-            tokens,
-            count,
-            block_size,
-            window,
-            False,
-            256,
-        )
-        ends = counts.cumsum(1, dtype=torch.int32)
-        job_ends = ((counts + per_job - 1) // per_job).cumsum(1, dtype=torch.int32)
-        _selected_gqa_backward_group_starts[grid](
-            starts,
-            counts,
-            ends,
-            cursor,
-            members,
-            job_ends,
-            jobs,
-            per_job,
-            first,
-            rows,
-            tokens,
-            count,
-            block_size,
-            window,
-            True,
-            256,
+            narrow,
+            num_warps=2 if narrow else 4,
+            num_stages=3,
         )
         max_jobs = min(rows * count, bins) + triton.cdiv(rows * count, per_job)
         _selected_gqa_backward_kv[(max_jobs, groups, batch)](
@@ -321,6 +397,7 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             4,
             per_job,
             (bins - 1).bit_length(),
+            pair is not None,
             num_warps=4,
             num_stages=1,
         )

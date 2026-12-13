@@ -98,22 +98,36 @@ can also retain the attended values to eliminate forward replay.
 
 On SM86, SM90 and SM120, long BF16 inputs with 16 query heads, two KV heads,
 head width 256, four-token blocks and 513 selection slots use grouped backward
-from 4,096 tokens per sequence. `_selected_gqa_backward_queries` computes the
-query gradient and saves the rounded softmax probabilities and score gradients
-for a window of up to 2,048 queries. `_selected_gqa_backward_group_starts`
-indexes those queries by the physical blocks they selected. The first member
-of each reduction job also records its block number. A single lookup replaces
-a binary search through block offsets in each key and value reduction.
-`_selected_gqa_backward_kv` sums contributions from up to 64 block selections
-in FP32 before adding them to the key and value gradients. Unaligned starts,
-duplicates and causal tails keep their original contributions.
+from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
+
+1. For contiguous INT32 starts, `pair_selected_blocks` finds pairs of blocks
+   starting at `8i` and `8i + 4` in the same query. The selected slots can
+   be far apart in score order. A shared-memory hash proposes candidates.
+   Only reciprocal matches with the exact starts form a pair. Collisions,
+   extra occurrences of repeated starts and shifted blocks remain separate.
+   This step uses runtime CUDA compilation when available.
+2. `_selected_gqa_backward_group_starts` indexes the records by physical
+   block. Each record encodes the query and either two selection slots or
+   one slot with its offset inside the block. The first member of each
+   reduction job records the block number for direct lookup.
+3. `_selected_gqa_backward_queries` computes the query gradient in the original
+   selection order and packs the rounded softmax probabilities and score
+   gradients. On SM86 and SM120, transposed products put the eight query
+   heads on the eight-wide side of the tensor-core instruction. SM90 uses
+   the wider four-warp tile.
+4. `_selected_gqa_backward_kv` reads each query and upstream gradient once
+   per record. A pair uses all eight columns of the same product. A single
+   shifted block can reach up to seven physical keys. Each job reduces up
+   to 64 records in FP32 before atomically adding the key and value gradients.
+   The original per-slot coefficients preserve multiplicity and causal tails.
 
 Per batch element, a full window's coefficient tile occupies 256.5 MiB and
 its membership list occupies about 4 MiB. At 256K the direct job map adds
-320.125 KiB. These buffers are reused across windows. A four-key selection
-can touch up to seven keys in a physical bin. Transposing the two products
-puts that dimension on the eight-wide side of the tensor-core instruction.
-Archived grouped graphs retain their prefix search and allocation contract.
+320.125 KiB. These buffers are reused across windows. Pair tags occupy the
+start of the coefficient tile until scatter completes, so pairing adds no
+global workspace. Other start layouts and builds without runtime CUDA
+compilation group individual selections. Archived grouped graphs retain
+their prefix search and allocation contract.
 Other CUDA geometries use
 `mlops_selected_block_gqa_backward`, which accumulates FP32 gradients by
 query. PyTorch provides the CPU and FP32 attention path.
