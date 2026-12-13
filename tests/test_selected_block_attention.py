@@ -321,6 +321,100 @@ def test_long_grouped_backward_uses_saved_selection_across_query_windows():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_query_pairs_preserve_all_slots_including_collisions_and_duplicates():
+    from mlops.kernels.selected_query_pairs import PAIR_PITCH, query_pair_kernel
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernel = query_pair_kernel(device)
+    if kernel is None:
+        pytest.skip("runtime CUDA compilation unavailable")
+    starts = torch.full((2, 7, 513), -1, device=device, dtype=torch.int32)
+    # 0 and 4,181 hash to the same bucket. A collision can lose an
+    # optimization but cannot cause an unrelated slot to change sides.
+    starts[0, 1, :5] = torch.tensor([0, 4181, 7, 7, 4], device=device)
+    starts[0, 2, :5] = torch.tensor([4181, 0, 8, 7, 7], device=device)
+    starts[0, 1:3, 512] = 9
+    starts[1, 3:5] = torch.arange(513, device=device)
+    starts[1, 5] = torch.arange(513, device=device)
+    starts[1, 6] = starts[1, 5] + 1000
+    records = torch.full((2, 4, 2, PAIR_PITCH), -7, device=device, dtype=torch.int32)
+    kernel(
+        grid=(3, 2, 1),
+        block=(256, 1, 1),
+        args=[starts, records, 1, 7, records.stride(0), PAIR_PITCH],
+    )
+    records, starts = records.cpu(), starts.cpu()
+    assert (records[:, 3] == -7).all()
+    assert records[1, 1, 0, 1026] < 1026
+    assert records[1, 2, 0, 1026] == 1026
+    for b in range(2):
+        for pair in range(3):
+            keys, slots = records[b, pair]
+            length = int(keys[1026])
+            assert 513 <= length <= 1026
+            for side in range(2):
+                index = (slots[:length] >> (10 * side)) & 1023
+                live = index != 1023
+                ids, order = index[live].sort()
+                torch.testing.assert_close(ids, torch.arange(513, dtype=ids.dtype))
+                torch.testing.assert_close(
+                    keys[:length][live][order], starts[b, 1 + 2 * pair + side]
+                )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_paired_backward_against_explicit_pytorch_attention(monkeypatch):
+    from mlops.kernels import selected_attention_backward as backward
+    from mlops.kernels.selected_query_pairs import query_pair_kernel
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if query_pair_kernel(device) is None:
+        pytest.skip("runtime CUDA compilation unavailable")
+    # Exercise the paired product even on machines that prefer a narrower tile.
+    monkeypatch.setitem(
+        backward._QUERY_PAIR_TILES, torch.cuda.get_device_capability(), 32
+    )
+    torch.manual_seed(532)
+    batch, tokens = 2, 4097
+    q, k, v = [
+        torch.randn(batch, tokens, h, 256, device=device, dtype=torch.bfloat16)
+        for h in (16, 2, 2)
+    ]
+    row = torch.arange(tokens, device=device).expand(batch, -1)
+    begin = torch.where(row < 1037, 0, 1037)
+    tail = row - (row - begin) % 4
+    selected = torch.stack((tail, begin, begin + 4, begin, row + 1, tail - 4), -1)
+    selected = selected.masked_fill(selected < begin[..., None], -1)
+    selected[1, 1::2] = selected[1, 1::2].flip(-1)
+    selected[:, ::37] = -1
+    starts = torch.full((batch, tokens, 513), -1, device=device, dtype=torch.int32)
+    starts[:, :, [0, 1, 27, 401, 511, 512]] = selected.int()
+    grad = torch.randn_like(q)
+    out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
+    actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
+
+    # Explicitly gather all four keys of every selected slot, including
+    # repeats. The two members can straddle a document boundary.
+    x, a, b = [t.float().requires_grad_() for t in (q, k, v)]
+    keys = (selected[..., None] + torch.arange(4, device=device)).flatten(2)
+    valid = (selected >= 0).repeat_interleave(4, dim=2) & (keys <= row[..., None])
+    index = (
+        torch.arange(batch, device=device)[:, None, None],
+        keys.masked_fill(~valid, 0),
+    )
+    scores = torch.einsum("btghd,btkgd->btghk", x.unflatten(2, (2, 8)), a[index]) / 16
+    mask = valid[:, :, None, None, :]
+    scores = scores.masked_fill(~mask, -torch.inf)
+    scores = torch.where(mask.any(-1, keepdim=True), scores, 0)
+    p = scores.softmax(-1).masked_fill(~mask, 0)
+    expected = torch.einsum("btghk,btkgd->btghd", p, b[index]).flatten(2, 3)
+    grads = torch.autograd.grad(expected, (x, a, b), grad.float())
+    for got, want in zip((out, *actual), (expected, *grads), strict=True):
+        assert (got.float() - want).norm() / want.norm() < 0.008
+        torch.testing.assert_close(got.float(), want, atol=0.08, rtol=0.04)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_adjacent_blocks_pair_once_and_keep_unaligned_starts_and_duplicates():
     from mlops.kernels.selected_block_pairs import pair_kernel
 

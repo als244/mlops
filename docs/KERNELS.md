@@ -110,11 +110,17 @@ from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
    block. Each record encodes the query and either two selection slots or
    one slot with its offset inside the block. The first member of each
    reduction job records the block number for direct lookup.
-3. `_selected_gqa_backward_queries` computes the query gradient in the original
-   selection order and packs the rounded softmax probabilities and score
-   gradients. On SM86 and SM120, transposed products put the eight query
-   heads on the eight-wide side of the tensor-core instruction. SM90 uses
-   the wider four-warp tile.
+3. `_selected_gqa_backward_queries` computes dQ and packs the rounded
+   probabilities and score gradients in the original selection slots. On
+   SM86 and SM120, transposed products put eight query heads on the
+   eight-wide side of the tensor-core instruction. On SM90, when block
+   pairing is available and the per-sequence query offsets fit in INT32,
+   `pair_selected_queries` combines the starts of two adjacent queries.
+   The 16-row product uses eight heads per query and loads shared keys
+   and values once. The queries retain separate membership, causal masks
+   and normalizers even across packed document boundaries. Repeats keep
+   their original multiplicities. The second query can sum its dQ terms
+   in a different order, so expect small rounding differences.
 4. `_selected_gqa_backward_kv` reads each query and upstream gradient once
    per record. A pair uses all eight columns of the same product. A single
    shifted block can reach up to seven physical keys. Each job reduces up
@@ -125,7 +131,13 @@ Per batch element, a full window's coefficient tile occupies 256.5 MiB and
 its membership list occupies about 4 MiB. At 256K the direct job map adds
 320.125 KiB. These buffers are reused across windows. Pair tags occupy the
 start of the coefficient tile until scatter completes, so pairing adds no
-global workspace. Other start layouts and builds without runtime CUDA
+global workspace. The SM90 query pairs use two aligned arrays of 1,056
+INT32 words per pair, including original slot indices and the union length.
+A full window borrows 8.25 MiB from the last 1,056 unwritten dQ rows.
+Windows overlapping those rows use the single-query product and finish
+writing dQ. Each batch element uses its own workspace.
+
+Other start layouts and builds without runtime CUDA
 compilation group individual selections. Archived grouped graphs retain
 their prefix search and allocation contract.
 Other CUDA geometries use

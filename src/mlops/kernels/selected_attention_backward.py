@@ -4,6 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
+# Key tile for the two-query product on each tuned architecture.
+_QUERY_PAIR_TILES = {(9, 0): 32}
+
 
 @triton.jit
 def _selected_gqa_backward_queries(
@@ -26,19 +29,36 @@ def _selected_gqa_backward_queries(
     WINDOW: tl.constexpr,
     KEY_TILE: tl.constexpr,
     NARROW: tl.constexpr,
+    PAIR_PITCH: tl.constexpr = 0,
 ):
     local = tl.program_id(0)
-    token = first + local
+    token = first + local * (2 if PAIR_PITCH else 1)
     group = tl.program_id(1)
     batch = tl.program_id(2).to(tl.int64)
     ratio: tl.constexpr = H // G
-    # With eight query heads, transposing the products avoids eight
-    # padded rows. The wider four-warp tile wins on Hopper.
+    # A single query can transpose its products to use just eight heads.
+    # Two adjacent queries can fill a 16-row tile without padding.
     head = tl.arange(0, 8 if NARROW else 16)
     feature = tl.arange(0, D)
     key_lane = tl.arange(0, KEY_TILE)
-    active = head < ratio
-    q_row = (batch * T + token) * H + group * ratio + head
+    if PAIR_PITCH:
+        # Lanes 0..7 and 8..15 see the same physical key tile but have
+        # independent selection membership, causal limits and normalizers.
+        # Only the batch bases need 64-bit offsets in this specialization.
+        Q += batch * T * H * D
+        OUT += batch * T * H * D
+        GRAD += batch * T * H * D
+        LSE += batch * T * H
+        DQ += batch * T * H * D
+        K += batch * T * G * D
+        V += batch * T * G * D
+        COEFF += batch * WINDOW * COUNT * BLOCK * H
+        side = head // ratio
+        active = head < 2 * ratio
+        q_row = (token + side) * H + group * ratio + head % ratio
+    else:
+        active = head < ratio
+        q_row = (batch * T + token) * H + group * ratio + head
     q_offset = q_row[:, None] * D + feature[None, :]
     q = tl.load(Q + q_offset, active[:, None], 0)
     grad = tl.load(GRAD + q_offset, active[:, None], 0)
@@ -49,22 +69,43 @@ def _selected_gqa_backward_queries(
         dq = tl.zeros((D, 8), tl.float32)
     else:
         dq = tl.zeros((16, D), tl.float32)
-    starts = STARTS + (batch * T + token) * COUNT
-    for tile in range(tl.cdiv(COUNT * BLOCK, KEY_TILE)):
+    if PAIR_PITCH:
+        starts = STARTS + batch * T * (H * D // 2) + local * 2 * PAIR_PITCH
+        limit = tl.load(starts + 2 * COUNT) * BLOCK
+    else:
+        starts = STARTS + (batch * T + token) * COUNT
+        limit = COUNT * BLOCK
+    for tile in range(tl.cdiv(limit, KEY_TILE)):
         column = tile * KEY_TILE + key_lane
-        start = tl.load(starts + column // BLOCK, column < COUNT * BLOCK, -1)
+        start = tl.load(starts + column // BLOCK, column < limit, -1)
         row = start + column % BLOCK
-        valid = (start >= 0) & (start <= token) & (row <= token)
-        kv_offset = (((batch * T + row) * G + group) * D)[:, None] + feature[None, :]
+        if PAIR_PITCH:
+            both = tl.load(
+                starts + PAIR_PITCH + column // BLOCK, column < limit, 0xFFFFF
+            )
+            slot = (both[None, :] >> (side[:, None] * 10)) & 1023
+            valid = (start >= 0) & (start <= token + 1) & (row <= token + 1)
+            kv_offset = ((row * G + group) * D)[:, None] + feature[None, :]
+        else:
+            valid = (start >= 0) & (start <= token) & (row <= token)
+            kv_offset = (((batch * T + row) * G + group) * D)[:, None] + feature[
+                None, :
+            ]
         k = tl.load(K + kv_offset, valid[:, None], 0)
         v = tl.load(V + kv_offset, valid[:, None], 0)
         if NARROW:
             score = tl.trans(tl.dot(k, tl.trans(q))) * (D**-0.5)
         else:
             score = tl.dot(q, tl.trans(k)) * (D**-0.5)
-        p = tl.where(
-            active[:, None] & valid[None, :], tl.exp(score - lse[:, None]), 0.0
-        )
+        if PAIR_PITCH:
+            live = (
+                (slot < COUNT)
+                & valid[None, :]
+                & (row[None, :] <= (token + side)[:, None])
+            )
+        else:
+            live = active[:, None] & valid[None, :]
+        p = tl.where(live, tl.exp(score - lse[:, None]), 0.0)
         if NARROW:
             dp = tl.trans(tl.dot(v, tl.trans(grad)))
         else:
@@ -76,14 +117,22 @@ def _selected_gqa_backward_queries(
             dq += tl.dot(ds, k)
         # The two KV GEMMs need the same rounded operands as the query GEMM.
         # Pack both 16-bit values in one coalesced store for the KV pass.
-        slot = ((batch * WINDOW + local) * COUNT + column // BLOCK) * G + group
-        offset = ((slot * BLOCK + column % BLOCK) * ratio)[None, :] + head[:, None]
+        if PAIR_PITCH:
+            entry = ((2 * local + side)[:, None] * COUNT + slot) * G + group
+            offset = (entry * BLOCK + (column % BLOCK)[None, :]) * ratio + (
+                head % ratio
+            )[:, None]
+            write = slot < COUNT
+        else:
+            entry = ((batch * WINDOW + local) * COUNT + column // BLOCK) * G + group
+            offset = ((entry * BLOCK + column % BLOCK) * ratio)[None, :] + head[:, None]
+            write = active[:, None] & (column[None, :] < COUNT * BLOCK)
         ds_bits = ds.to(tl.uint16, bitcast=True).to(tl.uint32)
         p_bits = p.to(q.dtype).to(tl.uint16, bitcast=True).to(tl.uint32)
         tl.store(
             COEFF + offset,
             (ds_bits << 16) | p_bits,
-            active[:, None] & (column[None, :] < COUNT * BLOCK),
+            write,
         )
     if NARROW:
         tl.store(DQ + q_offset, tl.trans(dq), active[:, None])
@@ -299,6 +348,28 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     # The pair tags die at the scatter. Reuse the first part of the
     # coefficient buffer, filled by the query pass immediately afterwards.
     pairs = coeff if pair is not None else None
+    query_pairs = None
+    pair_tile = _QUERY_PAIR_TILES.get(capability)
+    if (
+        pair is not None
+        and pair_tile is not None
+        and q.dtype == torch.bfloat16
+        and dq.is_contiguous()
+        and tokens * heads * width <= 2**31
+        and heads == 16
+        and groups == 2
+        and width == 256
+        and window == 2048
+    ):
+        from .selected_query_pairs import PAIR_PITCH, query_pair_kernel
+
+        query_pairs = query_pair_kernel(q.device)
+        # The union needs WINDOW * PAIR_PITCH INT32 words per batch.
+        # One BF16 dQ row holds 2,048 words. Borrow the last 1,056 rows
+        # only while disjoint from this window. The ordinary kernel fills
+        # every borrowed row before dQ is returned. No extra allocation.
+        scratch_rows = triton.cdiv(window * PAIR_PITCH, heads * width // 2)
+        scratch = dq[:, -scratch_rows:].view(torch.int32)
     for first in range(0, tokens, window):
         rows = min(window, tokens - first)
         grid = (triton.cdiv(rows * count, 256), batch)
@@ -351,11 +422,19 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             True,
             256,
         )
-        _selected_gqa_backward_queries[(rows, groups, batch)](
+        paired = query_pairs is not None and first + rows <= tokens - scratch_rows
+        if paired:
+            query_pairs(
+                grid=(rows // 2, batch, 1),
+                block=(256, 1, 1),
+                args=[starts, scratch, first, tokens, scratch.stride(0), PAIR_PITCH],
+            )
+        programs = rows // 2 if paired else rows
+        _selected_gqa_backward_queries[(programs, groups, batch)](
             q,
             k,
             v,
-            starts,
+            scratch if paired else starts,
             out,
             lse,
             grad,
@@ -369,9 +448,10 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
             count,
             block_size,
             window,
-            32,
-            narrow,
-            num_warps=2 if narrow else 4,
+            pair_tile if paired else 32,
+            narrow and not paired,
+            PAIR_PITCH if paired else 0,
+            num_warps=2 if paired or narrow else 4,
             num_stages=3,
         )
         max_jobs = min(rows * count, bins) + triton.cdiv(rows * count, per_job)
