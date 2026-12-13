@@ -134,3 +134,39 @@ def qwen4_stream_inject(residual, branch, gate):
     ):
         return _inject(residual, branch, gate)
     return residual + branch.unsqueeze(-2) * gate.unsqueeze(-1)
+
+
+@torch.library.custom_op("mlops::qwen4_stream_mix_into", mutates_args=("out",))
+def _mix_into(out: torch.Tensor, x: torch.Tensor, logits: torch.Tensor) -> None:
+    from ...kernels.destinations import check_output
+    from ...kernels.qwen4_streams import mix
+
+    check_output(out, x, logits, shape=(*x.shape[:-2], x.shape[-1]))
+    mix(x, logits, out=out)
+
+
+@torch.library.custom_op("mlops::qwen4_stream_inject_into", mutates_args=("out",))
+def _inject_into(
+    out: torch.Tensor, residual: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor
+) -> None:
+    from ...kernels.destinations import check_output
+    from ...kernels.qwen4_streams import inject
+
+    check_output(out, residual, branch, gate)
+    inject(residual, branch, gate, out=out)
+
+
+@_mix_into.register_fake
+@_inject_into.register_fake
+def _stream_into_fake(out, *args):
+    return None
+
+
+@flop_formula(_mix_into)
+def _mix_into_flops(out, *args, **kwargs):
+    return _mix_flops(*args, **kwargs)
+
+
+@flop_formula(_inject_into)
+def _inject_into_flops(out, *args, **kwargs):
+    return _inject_flops(*args, **kwargs)

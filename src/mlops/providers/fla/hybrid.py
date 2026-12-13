@@ -764,3 +764,22 @@ IMPLEMENTATIONS = tuple(
 )
 
 __all__ = ["IMPLEMENTATIONS"]
+
+
+@torch.library.custom_op("mlops::l2_norm_fla_fwd_into", mutates_args=("out",))
+def _l2_forward_into(out: torch.Tensor, x: torch.Tensor, eps: float) -> torch.Tensor:
+    from ...kernels.destinations import check_output
+    from ...kernels.l2_norm import fla_l2_norm_into
+
+    check_output(out, x)
+    return fla_l2_norm_into(out, x, eps)
+
+
+@_l2_forward_into.register_fake
+def _l2_forward_into_fake(out, x, eps):
+    return x.new_empty(x.shape[:-1], dtype=torch.float32)
+
+
+@flop_formula(_l2_forward_into)
+def _l2_into_flops(out, *args, **kwargs):
+    return _l2_forward_flops(*args, **kwargs)

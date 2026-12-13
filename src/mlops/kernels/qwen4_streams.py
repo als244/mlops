@@ -74,10 +74,11 @@ def _inject(
         tl.store(DG + token * G + groups, tl.sum(dg, 1), groups < G)
 
 
-def mix(x, logits, grad=None):
+def mix(x, logits, grad=None, *, out=None):
     groups, width = x.shape[-2:]
     tokens = x.numel() // (groups * width)
-    output = x.new_empty((*x.shape[:-2], width)) if grad is None else None
+    if grad is None and out is None:
+        out = x.new_empty((*x.shape[:-2], width))
     dx, dl = (
         (None, None)
         if grad is None
@@ -89,7 +90,7 @@ def mix(x, logits, grad=None):
             x.contiguous(),
             logits.contiguous(),
             None if grad is None else grad.contiguous(),
-            output,
+            out,
             dx,
             dl,
             groups,
@@ -98,13 +99,14 @@ def mix(x, logits, grad=None):
             tile,
             enable_fp_fusion=False,
         )
-    return output if grad is None else (dx, dl)
+    return out if grad is None else (dx, dl)
 
 
-def inject(residual, branch, gate, grad=None):
+def inject(residual, branch, gate, grad=None, *, out=None):
     groups, width = gate.shape[-1], branch.shape[-1]
     tokens = branch.numel() // width
-    out = residual.new_empty(residual.shape) if grad is None else None
+    if grad is None and out is None:
+        out = residual.new_empty(residual.shape)
     db, dg = (
         (None, None)
         if grad is None

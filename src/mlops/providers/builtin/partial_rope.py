@@ -10,9 +10,7 @@ from ...dispatch.registry import Implementation, SupportResult, register_impleme
 from ...kernels.partial_rope import partial_rope_backward, partial_rope_forward
 
 
-def _supports(
-    x, positions, _base, rotary_dim, cosine, sine, *, surface, **_kwargs
-):
+def _supports(x, positions, _base, rotary_dim, cosine, sine, *, surface, **_kwargs):
     del surface
     if not isinstance(x, torch.Tensor) or not isinstance(positions, torch.Tensor):
         return SupportResult.no("x and positions must be tensors")
@@ -46,9 +44,7 @@ def backward(grad_output, positions, base, rotary_dim, cosine, sine):
     )
 
 
-@torch.library.custom_op(
-    "mlops::partial_rope_builtin_triton_fwd", mutates_args=()
-)
+@torch.library.custom_op("mlops::partial_rope_builtin_triton_fwd", mutates_args=())
 def _forward_op(
     x: torch.Tensor,
     positions: torch.Tensor,
@@ -57,9 +53,7 @@ def _forward_op(
     cosine: torch.Tensor,
     sine: torch.Tensor,
 ) -> torch.Tensor:
-    return forward(
-        x, positions, float(base), int(rotary_dim), cosine, sine
-    )
+    return forward(x, positions, float(base), int(rotary_dim), cosine, sine)
 
 
 @_forward_op.register_fake
@@ -68,9 +62,7 @@ def _forward_fake(x, positions, base, rotary_dim, cosine, sine):
     return torch.empty_like(x)
 
 
-@torch.library.custom_op(
-    "mlops::partial_rope_builtin_triton_bwd", mutates_args=()
-)
+@torch.library.custom_op("mlops::partial_rope_builtin_triton_bwd", mutates_args=())
 def _backward_op(
     grad_output: torch.Tensor,
     positions: torch.Tensor,
@@ -146,16 +138,75 @@ _forward_op.register_autograd(_autograd_backward, setup_context=_setup_context)
 
 
 def apply(x, positions, base, rotary_dim, cosine, sine):
-    return _forward_op(
-        x, positions, float(base), int(rotary_dim), cosine, sine
-    )
+    return _forward_op(x, positions, float(base), int(rotary_dim), cosine, sine)
 
 
 IMPLEMENTATION = register_implementation(
     Implementation(
-        "partial_rope", "builtin.partial_rope.triton", "builtin", 100, True,
-        _supports, apply, forward, backward,
+        "partial_rope",
+        "builtin.partial_rope.triton",
+        "builtin",
+        100,
+        True,
+        _supports,
+        apply,
+        forward,
+        backward,
     )
 )
 
 __all__ = ["IMPLEMENTATION", "apply", "backward", "forward"]
+
+
+@torch.library.custom_op(
+    "mlops::partial_rope_builtin_triton_fwd_into", mutates_args=("out",)
+)
+def _forward_into(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    base: float,
+    rotary_dim: int,
+    cosine: torch.Tensor,
+    sine: torch.Tensor,
+) -> None:
+    from ...kernels.destinations import check_output
+
+    check_output(out, x, positions, cosine, sine)
+    partial_rope_forward(x, positions, base, rotary_dim, cosine, sine, out=out)
+
+
+@flop_formula(_forward_into)
+def _forward_into_flops(out, *args, **kwargs):
+    return _forward_flops(*args, **kwargs)
+
+
+@torch.library.custom_op(
+    "mlops::partial_rope_builtin_triton_bwd_into", mutates_args=("out",)
+)
+def _backward_into(
+    out: torch.Tensor,
+    grad_output: torch.Tensor,
+    positions: torch.Tensor,
+    base: float,
+    rotary_dim: int,
+    cosine: torch.Tensor,
+    sine: torch.Tensor,
+) -> None:
+    from ...kernels.destinations import check_output
+
+    check_output(out, grad_output, positions, cosine, sine)
+    partial_rope_backward(
+        grad_output, positions, base, rotary_dim, cosine, sine, out=out
+    )
+
+
+@flop_formula(_backward_into)
+def _backward_into_flops(out, *args, **kwargs):
+    return _backward_flops(*args, **kwargs)
+
+
+@_forward_into.register_fake
+@_backward_into.register_fake
+def _into_fake(out, *args):
+    return None

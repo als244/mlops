@@ -38,8 +38,9 @@ def _l2_strided_fwd(
     tl.store(R + row, rstd, row < N)
 
 
-def strided_l2_forward(x, eps):
-    output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+def strided_l2_forward(x, eps, *, output=None):
+    if output is None:
+        output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     rstd = torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device)
     rows = x.numel() // x.shape[-1]
     if rows:

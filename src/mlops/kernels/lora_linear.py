@@ -50,7 +50,7 @@ def mlops_lora_projection_add(
     tl.store(OUT + offset, base + delta, mask)
 
 
-def projection_add(base, inner, weight, scale, parts=None):
+def projection_add(base, inner, weight, scale, parts=None, *, out=None):
     import torch
 
     width, rank = weight.shape
@@ -85,9 +85,13 @@ def projection_add(base, inner, weight, scale, parts=None):
             ],
             -1,
         )
-        return (base + (delta if scale == 1.0 else delta * scale)).contiguous()
+        update = delta if scale == 1.0 else delta * scale
+        if out is not None:
+            return torch.add(base, update, out=out)
+        return (base + update).contiguous()
     rows = inner.numel() // inner.shape[-1]
-    out = base.new_empty(base.shape)
+    if out is None:
+        out = base.new_empty(base.shape)
     if rows and width:
         mlops_lora_projection_add[(triton.cdiv(rows, 32), triton.cdiv(width, 128))](
             base,

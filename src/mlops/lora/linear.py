@@ -193,3 +193,45 @@ class LoRAHead(_LanguageHeadOperations, LoRALinear):
         super().__init__(base, config)
         self.fp32_projection = getattr(base, "fp32_projection", False)
         self.logit_softcap = getattr(base, "logit_softcap", None)
+
+
+@torch.library.custom_op("mlops::lora_projection_add_into", mutates_args=("out",))
+def _projection_add_into(
+    out: torch.Tensor,
+    base: torch.Tensor,
+    inner: torch.Tensor,
+    weight: torch.Tensor,
+    scale: float,
+) -> None:
+    _add_into(out, base, inner, weight, scale)
+
+
+@torch.library.custom_op("mlops::lora_split_projection_add_into", mutates_args=("out",))
+def _split_add_into(
+    out: torch.Tensor,
+    base: torch.Tensor,
+    inner: torch.Tensor,
+    weight: torch.Tensor,
+    scale: float,
+    parts: list[int],
+) -> None:
+    _add_into(out, base, inner, weight, scale, parts)
+
+
+def _add_into(out, base, inner, weight, scale, parts=None):
+    from ..kernels.destinations import check_output
+    from ..kernels.lora_linear import projection_add
+
+    check_output(out, base, inner, weight)
+    projection_add(base, inner, weight, scale, parts, out=out)
+
+
+@_projection_add_into.register_fake
+@_split_add_into.register_fake
+def _into_fake(out, *args):
+    return None
+
+
+@flop_formula(_projection_add_into, _split_add_into)
+def _into_flops(out, *args, **kwargs):
+    return _projection_flops(*args, **kwargs)

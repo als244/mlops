@@ -73,6 +73,9 @@ class OperatorChunking:
     version: str
     output_axes: tuple[AxisFromInput | FactoredAxis | ChunkLocalOutput | None, ...]
     reductions: tuple[int, ...] = ()
+    # An optional overload accepting a fresh contiguous first result before
+    # the original arguments. It returns only the remaining results.
+    destination: str | None = None
 
 
 def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
@@ -140,10 +143,21 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "lora_sum_rows": ((flat,), ()),
         "lora_combine_bwd": ((local, flat), ()),
     }
+    destinations = {
+        "qwen4_stream_mix",
+        "qwen4_stream_inject",
+        "lora_projection_add",
+        "lora_split_projection_add",
+        "grouped_rms_norm_fwd",
+        "l2_norm_fla_fwd",
+        "partial_rope_builtin_triton_fwd",
+        "partial_rope_builtin_triton_bwd",
+    }
     return tuple(
         OperatorChunking(
             target=f"mlops.{name}.default",
-            version="1",
+            version="2" if name in destinations else "1",
+            destination=f"mlops.{name}_into.default" if name in destinations else None,
             output_axes=axes,
             reductions=reductions,
         )

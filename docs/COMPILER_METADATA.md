@@ -51,6 +51,17 @@ gated normalization, basic mHC and builtin LoRA routing/dispatch/grouped-linear
 operators. The batch factor describes flattened layouts, not a choice of axis.
 A compiler must validate the declarations against its actual graph geometry.
 
+A nonempty `OperatorChunking.destination` names an optional dispatcher
+overload for code generation after differentiation. Pass a disjoint, writable,
+contiguous tensor as the first argument, followed by the original arguments.
+This tensor must match the first result in shape, device and dtype. A slice
+with a nonzero storage offset is valid. The operator writes that result into
+the slice and returns the remaining result, if any. For instance, grouped
+RMSNorm writes normalized features and returns the inverse RMS. Stream mix,
+residual injection LoRA projection addition and partial RoPE return nothing. Each overload
+declares the write in its schema and uses the functional operator's math.
+Ordinary calls and their autograd rules are unchanged.
+
 `sonicmoe_chunking(compute_precision="bf16")` supplies seven operator descriptions,
 including accumulating backward overloads. Sorted expert rows and routing maps
 stay local. Expert counts and parameter gradients are additive. Saving local

@@ -16,6 +16,11 @@ def _forward(
     grad_dtype: torch.dtype | None,
     fuse_input_gradient: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    return out, _normalize(out, x, weight, eps, zero_centered)
+
+
+def _normalize(out, x, weight, eps, zero_centered):
     import triton
 
     from ...kernels.short_rms_norm import fwd_rms_norm_head
@@ -23,7 +28,6 @@ def _forward(
     groups, width = weight.shape
     rows = x.numel() // weight.numel()
     tile = max(1, min(32, 8192 // triton.next_power_of_2(width)))
-    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     rstd = x.new_empty(x.shape[:-1], dtype=torch.float32)
     if rows:
         fwd_rms_norm_head[(triton.cdiv(rows, tile), groups)](
@@ -39,7 +43,7 @@ def _forward(
             groups,
             num_warps=4,
         )
-    return out, rstd
+    return rstd
 
 
 @_forward.register_fake
@@ -171,3 +175,31 @@ def grouped_rms_norm(x, weight, eps=1e-5, *, zero_centered=False):
             torch.compiler.is_compiling(),
         )[0]
     return torch_rms_norm(x, weight, eps, zero_centered)
+
+
+@torch.library.custom_op("mlops::grouped_rms_norm_fwd_into", mutates_args=("out",))
+def _forward_into(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    zero_centered: bool,
+    grad_dtype: torch.dtype | None,
+    fuse_input_gradient: bool = False,
+) -> torch.Tensor:
+    from ...kernels.destinations import check_output
+
+    check_output(out, x, weight)
+    return _normalize(out, x, weight, eps, zero_centered)
+
+
+@_forward_into.register_fake
+def _fake_into(
+    out, x, weight, eps, zero_centered, grad_dtype, fuse_input_gradient=False
+):
+    return x.new_empty(x.shape[:-1], dtype=torch.float32)
+
+
+@flop_formula(_forward_into)
+def _into_flops(out, *args, **kwargs):
+    return _forward_flops(*args, **kwargs)

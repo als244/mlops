@@ -256,6 +256,14 @@ BACKWARD_OPERATORS = {
 }
 
 AUXILIARY_OPERATORS = {
+    "partial_rope_builtin_triton_fwd_into": partial_rope._forward_into,
+    "partial_rope_builtin_triton_bwd_into": partial_rope._backward_into,
+    "qwen4_stream_mix_into": qwen4_streams._mix_into,
+    "qwen4_stream_inject_into": qwen4_streams._inject_into,
+    "lora_projection_add_into": lora_linear._projection_add_into,
+    "lora_split_projection_add_into": lora_linear._split_add_into,
+    "grouped_rms_norm_fwd_into": grouped_rms_norm._forward_into,
+    "l2_norm_fla_fwd_into": fla_hybrid._l2_forward_into,
     "requantize_block_fp8": importlib.import_module(
         "mlops.providers.builtin.block_fp8"
     ).requantize_block_fp8,
