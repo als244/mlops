@@ -322,6 +322,14 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
     members = torch.empty((batch, window, count), device=q.device, dtype=torch.int32)
     counts = torch.empty((batch, bins), device=q.device, dtype=torch.int32)
     cursor = torch.empty_like(counts)
+    # Preserve the exact allocation recorded by existing plans even when
+    # the device or pointer alignment selects a larger reduction job.
+    # Both kernels index the flat buffer with the actual per-job stride.
+    min_job_size = 64
+    jobs = None
+    if direct_jobs:
+        capacity = bins + triton.cdiv(window * count, min_job_size)
+        jobs = torch.empty(batch * capacity, dtype=torch.int32, device=q.device)
     capability = torch.cuda.get_device_capability(q.device)
     narrow = heads // groups == 8 and capability in ((8, 6), (12, 0))
     # The archived operator and other selection layouts keep their format.
@@ -373,15 +381,7 @@ def grouped_backward(q, k, v, starts, out, lse, grad, block_size, *, direct_jobs
         # every borrowed row before dQ is returned. No extra allocation.
         scratch_rows = triton.cdiv(window * PAIR_PITCH, heads * width // 2)
         scratch = dq[:, -scratch_rows:].view(torch.int32)
-    per_job = 128 if kv_reduce is not None else 64
-    # At most one partially filled job per bin, plus the full jobs.
-    jobs = None
-    if direct_jobs:
-        jobs = torch.empty(
-            (batch, bins + triton.cdiv(window * count, per_job)),
-            dtype=torch.int32,
-            device=q.device,
-        )
+    per_job = 128 if kv_reduce is not None else min_job_size
     for first in range(0, tokens, window):
         rows = min(window, tokens - first)
         grid = (triton.cdiv(rows * count, 256), batch)

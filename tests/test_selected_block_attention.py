@@ -409,7 +409,22 @@ def test_paired_backward_against_explicit_pytorch_attention(
     storage = torch.randn(q.numel() + grad_offset, device=device, dtype=q.dtype)
     grad = storage[grad_offset:].view_as(q)
     out, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4)
-    actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
+    # The job map must keep the measured allocation even on an aligned
+    # input where Hopper consumes fewer records in the map.
+    allocations = []
+    empty = torch.empty
+
+    def record_empty(*args, **kwargs):
+        result = empty(*args, **kwargs)
+        if result.dtype == torch.int32:
+            allocations.append(result.numel())
+        return result
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(torch, "empty", record_empty)
+        actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
+    job_capacity = (tokens + 3) // 4 + 2048 * 513 // 64
+    assert batch * job_capacity in allocations
 
     if capability >= (9, 0):
         calls = [call.kwargs["args"] for call in pack.call_args_list]

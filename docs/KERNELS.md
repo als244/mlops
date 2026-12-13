@@ -137,8 +137,10 @@ from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
    order of FP32 accumulation.
 
 Per batch element, a full window's coefficient tile occupies 256.5 MiB and
-its membership list occupies about 4 MiB. At 256K the direct job map adds
-288.0625 KiB for 128-record jobs or 320.125 KiB for 64-record jobs.
+its membership list occupies about 4 MiB. At 256K the direct job map
+reserves 320.125 KiB, enough for 64-record jobs. The 128-record path uses
+a shorter prefix of the same allocation. Keeping the capacity fixed lets
+existing plans handle both aligned and unaligned inputs.
 These buffers are reused across windows. Pair tags occupy the start of the
 coefficient tile until scatter completes, so pairing adds no global workspace.
 
