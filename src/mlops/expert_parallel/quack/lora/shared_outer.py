@@ -6,7 +6,7 @@ The owner of replicated parameters sums these exactly once across ranks.
 """
 
 import torch
-from quack.gemm_interface import gemm_tuned
+from quack.gemm_interface import gemm_act, gemm_tuned
 
 from mlops.kernels.moe_grouped_gemm import paired_mm, paired_wgrad
 from mlops.kernels.quack_moe.pointwise import _Pointwise
@@ -58,6 +58,27 @@ class SharedOuterExperts(LoRAExperts):
                     limit=self.cfg.swiglu_limit,
                     group_size=self.group_size,
                 )
+        elif (
+            low is not None
+            and self.cfg.compute_precision == "bf16"
+            and self.cfg.swiglu_limit is None
+        ):
+            # Match the local SonicMoE path. Rounding the base GEMM to BF16
+            # before the addition can erase small adapter contributions.
+            delta = paired_mm(low, b, cu, interleaved=True, scale=self.lora.scale)
+            h, active = gemm_act(
+                rows,
+                weight.mT,
+                C=delta,
+                # Each tile consumes its own addend once. Autotuning may run
+                # multiple candidates, so give those a separate output.
+                preact_out=None if self.cfg.gemm_tuned else delta,
+                activation="swiglu",
+                cu_seqlens_m=cu,
+                store_preact=True,
+                tuned=self.cfg.gemm_tuned,
+                config=self.policy.up,
+            )
         else:
             h = self._linear(x, weight, cu, config=self.policy.up)
             if low is not None:

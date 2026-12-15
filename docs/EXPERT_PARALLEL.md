@@ -353,6 +353,13 @@ and down B stay replicated with a leading dimension of one. Each rank
 accumulates their contributions in FP32 over the rows it computes,
 including any borrowed experts.
 
+With BF16 and unclamped SwiGLU, the shared-outer gate/up GEMM adds the
+scaled adapter to its FP32 accumulator. SwiGLU reads that sum before the
+preactivation is saved in BF16 for backward. This preserves small adapter
+contributions and matches the rounding point in the local SonicMoE path.
+Weighted expert rows and rank-local partial sums still travel in BF16,
+so the two layouts can produce different outputs and later routing decisions.
+
 For standalone training call `layer.synchronize_replicated_gradients()`
 once after accumulating all microbatches and before updating weights.
 For portable layers the caller initializes the replicas consistently and
