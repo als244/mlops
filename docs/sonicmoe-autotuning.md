@@ -76,6 +76,22 @@ Cooperative searches require every rank to enter identical tuner searches with
 identical inputs and ordering. Ordinary independent workers must leave
 `MLOPS_QUACK_TUNE_DISTRIBUTED` disabled.
 
+## Route reduction
+
+The SonicMoE providers for `moe` and `expert_lora` use the same
+[route reduction](../src/mlops/kernels/quack_moe/reduce.py) as the
+[BF16 shared-outer EP path](EXPERT_PARALLEL.md). For each token the kernel
+reads expert rows in routing order and sums groups of four in FP32. It masks
+unused slots in the last group. Forward applies the routing scores.
+The input gradients already include the scores, so backward only sums.
+Both calls write directly to the caller's contiguous result buffer.
+
+Fixing the group size prevents independent tuning runs from changing the
+order of additions. A small difference at a BF16 rounding boundary can
+otherwise change which experts the next layer selects. The group size
+is independent of the parameter-gradient dtype. GEMM tuning still applies.
+Rebuild and remeasure saved programs that used the previous reduction.
+
 ## Comparing numerical results
 
 Independent searches can select different tiles and therefore different

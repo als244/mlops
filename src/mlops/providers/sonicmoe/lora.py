@@ -15,12 +15,12 @@ communication. The per-expert layout uses the following fused operations.
   epilogue for the down projection and is not saved. The backward takes
   ``h``'s cotangent ``dh``, forms ``dz = dh @ B``, accumulates the LoRA
   branch ``dz @ A`` into the base's row gradient in place
-  (``gemm_add_inplace``), sums the rows back onto their tokens with
-  SonicMoE's token-broadcast backward, and takes ``dA = dzᵀ x`` and
+  (``gemm_add_inplace``), sums the rows in fixed groups of four routes
+  per token, and takes ``dA = dzᵀ x`` and
   ``dB = dhᵀ z`` as varlen-K GEMMs, ``x`` gathered by the same index;
-* down: ``y = a @ Wᵀ + z @ Bᵀ`` through ``gemm_add``, then SonicMoE's router
-  kernel combines the rows onto their tokens with the route weights and the
-  residual. The backward reads the token cotangent through ``A_idx`` into the
+* down: ``y = a @ Wᵀ + z @ Bᵀ`` through ``gemm_add``. The same reduction
+  weights the rows by their route scores before adding the residual. The
+  backward reads the token cotangent through ``A_idx`` into the
   unscaled row gradient ``r = dy @ W`` (LoRA branch accumulated in place) and
   one row pass over ``r`` and ``h`` gives the score gradient ``<r, a>``,
   the pre-activation gradient ``dh`` of ``score · r`` and, when a weight or
@@ -405,6 +405,8 @@ def _up_backward_impl(
     *,
     gradient_outputs=None,
 ):
+    from ...kernels.quack_moe.reduce import reduce_expert_rows
+
     functional = kernels()
     dh = grad_h.contiguous()
     rows, width = dh.shape[0], x.shape[1]
@@ -442,15 +444,7 @@ def _up_backward_impl(
         if a13 is not None and not shared:
             _accumulate_through(dz, a13, expanded, offsets)
         dx = torch.empty_like(x)
-        functional.backward._token_broadcast_backward(
-            dx_reduced=dx,
-            dx_expanded=expanded,
-            s_reverse_scatter_idx=reverse,
-            num_activated_expert_per_token_offset=None,
-            varlen_K_max=int(top_k),
-            H=width,
-            is_varlen_K=False,
-        )
+        reduce_expert_rows(expanded, reverse, dx, top_k)
         if shared:
             dx.addmm_(dz, a13[0])
     dtype = x.dtype if grad_dtype is None else grad_dtype
@@ -646,7 +640,9 @@ def _down_forward(
     serve the backward."""
     from quack.gemm_interface import gemm_add
 
-    functional = kernels()
+    from ...kernels.quack_moe.reduce import reduce_expert_rows
+
+    kernels()
     z = _low(a, a2, offsets)
     shared = b2.shape[0] != a2.shape[0]
     if shared:
@@ -669,16 +665,7 @@ def _down_forward(
             y = torch.empty(a.shape[0], down.shape[1], dtype=a.dtype, device=a.device)
             gemm_add(a, down.transpose(1, 2), c, out=y, cu_seqlens_m=offsets)
     combined = torch.empty_like(residual)
-    functional.forward._router_forward(
-        y=y,
-        o=combined,
-        topk_scores=scores,
-        s_reverse_scatter_idx=reverse,
-        num_activated_expert_per_token_offset=None,
-        varlen_K_max=int(top_k),
-        H=residual.shape[1],
-        is_varlen_K=False,
-    )
+    reduce_expert_rows(y, reverse, combined, top_k, scores=scores)
     if shared:
         combined.addmm_(z, b2[0].T)
     return combined + residual, z

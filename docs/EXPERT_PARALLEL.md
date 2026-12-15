@@ -361,7 +361,9 @@ contributions and matches the rounding point in the local SonicMoE path.
 For BF16 shared-outer LoRA with rank at most the model width, the rank
 that owns a token gathers each unweighted down-projection row from
 MoonEP's mapped buffer. It multiplies by the original routing scores and
-sums in FP32 before storing one BF16 vector per token. The same buffer
+sums in FP32 before storing one BF16 vector per token. The local and mapped
+paths [group the routes identically](sonicmoe-autotuning.md#route-reduction)
+for this sum and for the input gradient in backward. The same buffer
 then carries the rank vectors for the shared down B projection. Applying
 B once per token avoids a separate full-width adapter update on each
 expert row. This sends more rows over NVLink when several experts for a

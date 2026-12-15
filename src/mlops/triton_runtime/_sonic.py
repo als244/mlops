@@ -12,6 +12,7 @@ from ._scope import TritonCalls
 
 def sonic_triton_calls():
     from mlops.kernels import moe_router
+    from mlops.kernels.quack_moe.reduce import _gather_expert_rows
     from mlops.quack_runtime import initialize
     from mlops.quack_runtime.autotune import sonicmoe_functional
 
@@ -19,7 +20,6 @@ def sonic_triton_calls():
     functional = sonicmoe_functional()
     metadata = functional.triton_kernels
     bitmatrix = importlib.import_module("sonicmoe.functional.triton_kernels.bitmatrix")
-    reduction = importlib.import_module("sonicmoe.functional.reduction_over_k_gather")
     activation = importlib.import_module("mlops.kernels.quack_moe.swiglu_rows")
     return TritonCalls(
         (
@@ -28,7 +28,7 @@ def sonic_triton_calls():
             metadata._compute_col_partial_sum_kernel,
             bitmatrix._bitmatrix_metadata_compute_stage1,
             bitmatrix._bitmatrix_metadata_compute_stage2,
-            reduction.token_gather_sum_kernel.fn,
+            _gather_expert_rows,
             activation._swiglu_rows,
             activation._swiglu_rows_backward,
             activation._routed_swiglu_rows_backward,

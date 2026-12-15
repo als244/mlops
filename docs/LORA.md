@@ -112,7 +112,8 @@ expert's SwiGLU as `mlops.moe`'s does (see [OPS.md](OPS.md#moe)). With zero
 with the `quack` and `sonicmoe` extras -- and the builtin grouped GEMMs
 elsewhere; `"builtin"` or `"sonicmoe"` force one. On the default per-expert SonicMoE path the
 routed rows are never materialized: the GEMMs gather them from the token rows
-and SonicMoE's router kernels sum them back, the up projection adds the LoRA
+and the [fixed route reduction](sonicmoe-autotuning.md#route-reduction) sums
+them back. The up projection adds the LoRA
 term before SwiGLU inside Quack's gated GEMM, the down projection adds its
 term inside its GEMM, each backward accumulates the LoRA branch into the base
 row gradient in place, one row pass over the interleaved pre-activation gives

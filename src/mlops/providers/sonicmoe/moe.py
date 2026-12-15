@@ -3,8 +3,9 @@
 Routing is the package's own (``kernels.moe_router``), so every routing mode,
 bias and group rule, the auxiliary loss and the probability sums are exactly
 the builtin's. SonicMoE provides the routing metadata, the gathered up
-projection with SwiGLU, the down projection with the score-weighted combine,
-and the fused backward kernels, all on Quack's CuTe DSL GEMMs. The package's
+projection with SwiGLU, the down projection and fused backward kernels on
+Quack CuTe DSL GEMMs. The weighted sum and input-gradient reduction share
+their addition order with the shared-outer expert-parallel path. The package's
 nn.Linear weight layout -- ``w13 [E, 2I, H]`` with gate rows then up rows,
 ``w2 [E, H, I]`` -- is SonicMoE's native storage, so no weight is copied.
 
@@ -240,7 +241,9 @@ def down_projection(
     (clamped at ``limit``) and quantizes in one pass."""
     from quack.gemm_interface import gemm
 
-    functional_kernels = kernels()
+    from ...kernels.quack_moe.reduce import reduce_expert_rows
+
+    kernels()
     width = residual_flat.shape[1]
     if compute_precision in fp8.PRECISIONS:
         y = (
@@ -252,15 +255,12 @@ def down_projection(
         y = torch.empty(a.shape[0], width, dtype=a.dtype, device=a.device)
         gemm(a, w2_experts.transpose(1, 2), out=y, cu_seqlens_m=offsets)
     combined = torch.empty_like(residual_flat)
-    functional_kernels.forward._router_forward(
-        y=y,
-        o=combined,
-        topk_scores=route_weights.reshape(-1).float(),
-        s_reverse_scatter_idx=reverse,
-        num_activated_expert_per_token_offset=None,
-        varlen_K_max=route_weights.shape[1],
-        H=width,
-        is_varlen_K=False,
+    reduce_expert_rows(
+        y,
+        reverse,
+        combined,
+        route_weights.shape[1],
+        scores=route_weights.reshape(-1).float(),
     )
     return combined + residual_flat
 
@@ -384,6 +384,8 @@ def up_backward(
     onto their tokens."""
     from quack.gemm_interface import gemm
 
+    from ...kernels.quack_moe.reduce import reduce_expert_rows
+
     functional_kernels = kernels()
     width = h2_flat.shape[1]
     dh = dh.contiguous()  # an autograd cotangent need not be; the GEMM needs it so
@@ -418,15 +420,7 @@ def up_backward(
             concat_layout=("out",),
         )
     grad_h2 = torch.empty_like(h2_flat)
-    functional_kernels.backward._token_broadcast_backward(
-        dx_reduced=grad_h2,
-        dx_expanded=dx_expanded,
-        s_reverse_scatter_idx=reverse,
-        num_activated_expert_per_token_offset=None,
-        varlen_K_max=top_k,
-        H=width,
-        is_varlen_K=False,
-    )
+    reduce_expert_rows(dx_expanded, reverse, grad_h2, top_k)
     return grad_h2, dw13
 
 
