@@ -14,6 +14,7 @@ from mlops.kernels.quack_moe.rows import bf16_rows, down_derivative, scaled_rows
 from mlops.kernels.quack_moe.swiglu_rows import swiglu_rows
 from mlops.providers.sonicmoe import block_fp8
 
+from .combine import SharedDown
 from .math import LORA_GEMM, LoRAExperts
 
 
@@ -91,6 +92,19 @@ class SharedOuterExperts(LoRAExperts):
         return h, active
 
     def down(self, activation, weight, probabilities, cu, out):
+        if (
+            self.adapt
+            and self.cfg.compute_precision == "bf16"
+            and self.lora.rank <= out.shape[1]
+        ):
+            # The shared B commutes with the weighted sum. Defer it until
+            # combine and reuse the communication slot for both products.
+            a, b = self.banks[1].factors.compute_weights
+            base = self._linear(
+                activation, weight, cu, out=out, config=self.policy.down
+            )
+            low = self._low(activation, a, cu)
+            return SharedDown(base, low, b[0], self.lora.scale)
         if self.block:
             base = block_fp8.project_down(
                 activation, self._block_weight(weight), cu, group_size=self.group_size

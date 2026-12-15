@@ -357,8 +357,22 @@ With BF16 and unclamped SwiGLU, the shared-outer gate/up GEMM adds the
 scaled adapter to its FP32 accumulator. SwiGLU reads that sum before the
 preactivation is saved in BF16 for backward. This preserves small adapter
 contributions and matches the rounding point in the local SonicMoE path.
-Weighted expert rows and rank-local partial sums still travel in BF16,
-so the two layouts can produce different outputs and later routing decisions.
+
+For BF16 shared-outer LoRA with rank at most the model width, the rank
+that owns a token gathers each unweighted down-projection row from
+MoonEP's mapped buffer. It multiplies by the original routing scores and
+sums in FP32 before storing one BF16 vector per token. The same buffer
+then carries the rank vectors for the shared down B projection. Applying
+B once per token avoids a separate full-width adapter update on each
+expert row. This sends more rows over NVLink when several experts for a
+token run on the same GPU, but avoids rounding weighted rows and per-GPU
+partial sums to BF16. The other layouts and precisions keep MoonEP's
+ordinary combine. Backward communication is unchanged.
+
+Remeasure and replan existing BF16 shared-outer workloads before using
+the new allocation sequence. Different reduction schedules, kernel
+choices and optimizer rounding can still change later routing decisions
+and training trajectories across layouts.
 
 For standalone training call `layer.synchronize_replicated_gradients()`
 once after accumulating all microbatches and before updating weights.

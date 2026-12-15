@@ -7,6 +7,7 @@ from ..config import config_signature
 from ..runtime import _Runtime
 from ..shared_expert import frozen_shared_math
 from ..weights import _Bank
+from .combine import SharedDown
 from .math import LoRAExperts
 from .storage import FactorBank
 
@@ -67,6 +68,16 @@ class LoRARuntime(_Runtime):
 
             return BlockLoRAExperts(self.chunk_cfg, self.lora, self.banks)
         return LoRAExperts(self.chunk_cfg, self.lora, self.banks)
+
+    def _combine_forward(self, streams, chunk, rows, probabilities):
+        if isinstance(rows, SharedDown):
+            return rows.combine(streams, chunk, probabilities, self.rank_sync)
+        return super()._combine_forward(streams, chunk, rows, probabilities)
+
+    def _join_outputs(self, outputs):
+        if isinstance(outputs[0], SharedDown):
+            return SharedDown.project(outputs)
+        return super()._join_outputs(outputs)
 
     def _make_bank(self, out_features, in_features):
         return ProjectionBank(

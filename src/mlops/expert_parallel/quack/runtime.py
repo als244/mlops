@@ -191,6 +191,13 @@ class _Runtime(ChunkResources):
             released = streams.transfer.record_event()
         return (output, output_p), released
 
+    def _combine_forward(self, streams, chunk, rows, probabilities):
+        (output, _), released = self._combine(streams, chunk, rows)
+        return output, released
+
+    def _join_outputs(self, outputs):
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
     def _destination(self, chunk):
         slot = chunk.buffer.hidden_nvsh_buffer_view
         return slot if self.reuse_communication_buffers else torch.empty_like(slot)
@@ -259,7 +266,7 @@ class _Runtime(ChunkResources):
                         # input or preactivation escapes this output-only call.
                         chunk.received = preact = None
                 with streams.range(f"fwd.{i}.down"):
-                    weighted = self.math.down(
+                    rows = self.math.down(
                         activation,
                         self.banks[1].weight_state.compute_weights,
                         chunk.probabilities,
@@ -278,8 +285,8 @@ class _Runtime(ChunkResources):
                 streams.comm.wait_event(expert_done)
                 if following is not None:
                     self._prefetch(streams, following, "fwd")
-                combined, released = self._combine(streams, chunk, weighted)
-                outputs.append(combined[0])
+                combined, released = self._combine_forward(streams, chunk, rows, p)
+                outputs.append(combined)
                 if i + m < n:
                     streams.comm.wait_event(released)
                     pending[i + m] = self._submit_dispatch(
@@ -291,10 +298,10 @@ class _Runtime(ChunkResources):
                     )
                     self._prefetch(streams, following, "fwd")
                 chunk = following
-                weighted = combined = preact = None
+                rows = combined = preact = None
             streams.finish((outputs, state))
             with streams.range("fwd.output_join"):
-                output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+                output = self._join_outputs(outputs)
                 if shared_output is not None:
                     output = output + shared_output
                 return output, state + shared_state
