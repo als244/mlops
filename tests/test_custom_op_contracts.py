@@ -1253,6 +1253,18 @@ def test_dependency_layers_do_not_bypass_semantic_operations():
             assert "torch.library.custom_op" not in source, path
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "head_loss_builtin_chunked_fwd",
+        "lora_head_loss_builtin_chunked_fwd",
+        "head_objective_builtin_chunked_fwd",
+    ],
+)
+def test_one_pass_heads_declare_gradient_retention(name):
+    assert getattr(torch.ops.mlops, name).default.retain_for_backward is True
+
+
 @pytest.mark.parametrize("name", sorted(set(FORWARD_OPERATORS) | BACKWARD_OPERATORS))
 def test_registered_operator_schema_is_functional(name):
     schema = getattr(torch.ops.mlops, name).default._schema

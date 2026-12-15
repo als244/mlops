@@ -122,6 +122,16 @@ annotation. It recommends preserving backward-required expert IDs and weights
 so replay does not repeat discrete selection. A consuming compiler defines
 policy precedence and storage placement. The annotation changes no arithmetic.
 
+## One-pass token heads
+
+The built-in chunked forwards for `head_loss`, `lora_head_loss` and
+`head_objective` also declare `retain_for_backward = True`. Each computes
+the requested gradients while its chunk of vocabulary logits is live.
+A compiler honoring this declaration keeps the returned gradients that
+backward consumes. Backward scales them by the incoming loss derivative.
+The logits stay local to each chunk. Replaying the forward to recover
+those gradients would repeat both vocabulary projections.
+
 ## Read-only values and layouts
 
 `fla_input_layouts()` returns nine `OperatorInputLayouts` records. Each target is

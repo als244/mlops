@@ -296,6 +296,10 @@ def _autograd_backward(ctx, grad_loss, *_grad_seed_outputs):
 
 _forward_op.register_autograd(_autograd_backward, setup_context=_setup_context)
 
+# Forward computes the gradients while the logits are live. Keep the
+# gradients needed by backward so it only applies the loss cotangent.
+torch.ops.mlops.lora_head_loss_builtin_chunked_fwd.default.retain_for_backward = True
+
 
 def apply(
     hidden,
