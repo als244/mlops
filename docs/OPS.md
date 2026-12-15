@@ -39,6 +39,8 @@ from mlops import (
     dsa_selection_override,
     embedding,
     flash_attention,
+    interleaved_rope_tables,
+    vision_attention,
     gated_rms_norm,
     gelu,
     head_loss,
@@ -187,6 +189,8 @@ replay is correct.
 | [Relative GQA](#relative-grouped-query-attention) | packed causal attention | `[B,H,T,D]` | Triton or query-blocked PyTorch |
 | [AttnRes](#attention-residuals) | residual mixing | `[...,Q,D]` | Triton or PyTorch |
 | [Block-scaled expert projections](#block-scaled-expert-projections) | grouped MoE | `[rows,out_features]` | by GPU and checkpoint format |
+| `interleaved_rope_tables` | position | pair of `[T,D]` | PyTorch indexing |
+| `vision_attention` | image attention | `[T,H,D]` | rotary arithmetic and `flash_attention` |
 | `flash_attention` | dense attention | `[T,Hq,Dh]` | `builtin.flash_attention.aten` |
 | `index_scores`, `topk_indices` | DSA selection | `[T,T]`, `[T,K]` | `builtin.index_scores.einsum` / not dispatched |
 | `dsa_indexer_key_norm` | indexer normalization | shape of key | `builtin.dsa_indexer_key_norm.layer_norm` |
@@ -770,6 +774,33 @@ query = partial_rope(
 ```
 
 ## Dense and latent attention
+
+### `interleaved_rope_tables`
+
+```python
+cos, sin = interleaved_rope_tables(cosine, sine, positions, (11, 11, 10))
+```
+
+Supply repeated-half tables `[capacity, D]` and integer coordinates `[3, T]`
+in time, height, width order. Frequencies cycle through the three axes.
+The sections count frequency pairs per axis and must describe that cycle.
+Every coordinate must be in `[0, capacity)`. The resulting `[T, D]` tables
+use physical row indices. Keep document-local positions for causal masks and
+compression. Select the first physical row of a pooled group for its rotation.
+
+### `vision_attention`
+
+```python
+output = vision_attention(q, k, v, cosine, sine, cu_seqlens, max_seqlen,
+                          pairwise=False)
+```
+
+Q, K and V share shape `[T, H, D]`. Supply already-gathered phases as
+`[T, D/2]` cosine and sine tensors. Q and K rotate in FP32 across halves
+or, with `pairwise=True`, across neighboring channels. The operation then
+uses bidirectional `flash_attention` with the original dtype. Include class
+tokens in the offsets and the maximum length. Put padding in its own
+segment. No attention crosses segment boundaries.
 
 ### `flash_attention`
 

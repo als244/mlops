@@ -47,6 +47,7 @@ from .routing import sigmoid_topk
 from .selected_attention import select_compressed_blocks, selected_block_attention
 from .sequence_metadata import prepare_packed_sequence_metadata
 from .swiglu import packed_swiglu, swiglu
+from .vision import interleaved_rope_tables, vision_attention
 
 # One choice for a whole process tree, if the environment makes it.
 _environment_choices = apply_environment_overrides()
@@ -67,6 +68,7 @@ __all__ = [
     "head_loss",
     "head_objective",
     "index_scores",
+    "interleaved_rope_tables",
     "kda_decay",
     "kimi_delta_attention",
     "l2_norm",
@@ -95,4 +97,5 @@ __all__ = [
     "sparse_mla",
     "swiglu",
     "topk_indices",
+    "vision_attention",
 ]
