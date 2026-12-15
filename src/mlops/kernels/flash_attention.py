@@ -21,10 +21,10 @@ def _sequence_ids(cu_seqlens: torch.Tensor, total: int) -> torch.Tensor:
     return torch.searchsorted(cu_seqlens[1:], tokens, right=True)
 
 
-def _block_causal_mask(
-    cu_seqlens: torch.Tensor, total: int, device: torch.device
+def _block_mask(
+    cu_seqlens: torch.Tensor, total: int, device: torch.device, *, causal: bool
 ) -> torch.Tensor:
-    """Build the packed causal mask without mutation.
+    """Build a packed mask with optional causal ordering without mutation.
 
     A slice-assignment implementation is mathematically straightforward but
     leaves ``aten.copy_`` in the pre-decomposition Export graph.  There is no
@@ -33,10 +33,10 @@ def _block_causal_mask(
     by strict Export/AOTAutograd as well as ordinary eager autograd.
     """
     sequence_ids = _sequence_ids(cu_seqlens, total)
-    positions = torch.arange(total, dtype=torch.int64, device=device)
-    allowed = (sequence_ids[:, None] == sequence_ids[None, :]) & (
-        positions[:, None] >= positions[None, :]
-    )
+    allowed = sequence_ids[:, None] == sequence_ids[None, :]
+    if causal:
+        positions = torch.arange(total, dtype=torch.int64, device=device)
+        allowed = allowed & (positions[:, None] >= positions[None, :])
     zeros = torch.zeros((total, total), device=device)
     blocked = torch.full((total, total), float("-inf"), device=device)
     return torch.where(allowed, zeros, blocked)
@@ -52,13 +52,11 @@ def native_torch_attention(
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
     """Match the raw models' single-call packed varlen SDPA expression."""
-    if not causal:
-        raise ValueError("reference packed SDPA requires causal=True")
     repeat = q.shape[1] // k.shape[1]
     query = q.transpose(0, 1).unsqueeze(0)
     key = k.repeat_interleave(repeat, dim=1).transpose(0, 1).unsqueeze(0)
     value = v.repeat_interleave(repeat, dim=1).transpose(0, 1).unsqueeze(0)
-    mask = _block_causal_mask(cu_seqlens, q.shape[0], q.device).to(q.dtype)
+    mask = _block_mask(cu_seqlens, q.shape[0], q.device, causal=causal).to(q.dtype)
     output = functional.scaled_dot_product_attention(
         query,
         key,

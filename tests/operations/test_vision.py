@@ -91,3 +91,30 @@ def test_vision_attention_packed_forward_and_gradients(width, pairwise):
         assert torch.equal(out[:13], after[:13])
         assert torch.equal(out[41:], after[41:])
         assert not after[13:41].count_nonzero()
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_native_packed_mask_matches_separate_documents(causal):
+    rng = torch.Generator().manual_seed(23)
+    q, k, v = [
+        torch.randn(9, h, 8, generator=rng, requires_grad=True) for h in (4, 2, 2)
+    ]
+    lengths = torch.tensor([0, 2, 2, 9, 9], dtype=torch.int32)
+    out = mlops.flash_attention(q, k, v, lengths, 7, causal=causal)
+    separate = []
+    for start, stop in [(0, 2), (2, 9)]:
+        separate.append(
+            F.scaled_dot_product_attention(
+                q[start:stop].transpose(0, 1),
+                k[start:stop].repeat_interleave(2, 1).transpose(0, 1),
+                v[start:stop].repeat_interleave(2, 1).transpose(0, 1),
+                is_causal=causal,
+            ).transpose(0, 1)
+        )
+    ref = torch.cat(separate)
+    torch.testing.assert_close(out, ref)
+    grad = torch.randn(out.shape, generator=rng)
+    torch.testing.assert_close(
+        torch.autograd.grad(out, (q, k, v), grad),
+        torch.autograd.grad(ref, (q, k, v), grad),
+    )
