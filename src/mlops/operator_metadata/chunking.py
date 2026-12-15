@@ -127,6 +127,7 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "lora_projection_add": ((same,), ()),
         "lora_split_projection_add": ((same,), ()),
         "lora_router_logits_bwd": ((flat, None), (1,)),
+        "routing_counts": ((AxisFromInput(0),), ()),
         "lora_route": ((flat, flat), ()),
         "lora_route_bwd": ((flat,), ()),
         # Prefix counts add across chunks; sort/slot indices stay chunk-local.
@@ -140,6 +141,11 @@ def operator_chunking(batch_size: int = 1) -> tuple[OperatorChunking, ...]:
         "lora_grouped_linear_bwd": ((local, None), (1,)),
         "lora_grouped_linear_bwd_accumulate": ((local, None), (1,)),
         "lora_combine": ((flat,), ()),
+        "moe_builtin_grouped_gemm_finish_fwd": ((AxisFromInput(6),), ()),
+        "moe_builtin_grouped_gemm_finish_bwd": (
+            (local, None, AxisFromInput(3), AxisFromInput(0)),
+            (1,),
+        ),
         "lora_sum_rows": ((flat,), ()),
         "lora_combine_bwd": ((local, flat), ()),
     }
@@ -220,7 +226,26 @@ def sonicmoe_chunking(
         for name, (axes, reductions) in specifications.items()
         if name.endswith("_bwd")
     )
-    return (*original, *accumulating)
+    # The BF16 base path shares routing with the adapters. The finish
+    # rules require the same invocation's token-local routing maps.
+    base = tuple(
+        OperatorChunking(
+            target=f"mlops.{name}.default",
+            version="bf16-routed-1",
+            output_axes=axes,
+            reductions=reductions,
+        )
+        for name, (axes, reductions) in {
+            "sonicmoe_up_fwd": ((local, local), ()),
+            "sonicmoe_up_bwd": ((AxisFromInput(1), None), (1,)),
+            "moe_sonicmoe_finish_fwd": ((AxisFromInput(7),), ()),
+            "moe_sonicmoe_finish_bwd": (
+                (local, None, AxisFromInput(3), AxisFromInput(0)),
+                (1,),
+            ),
+        }.items()
+    )
+    return (*original, *accumulating, *base)
 
 
 def mhc_chunking(*, batch_size: int = 1) -> tuple[OperatorChunking, ...]:

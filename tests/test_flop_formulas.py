@@ -347,6 +347,24 @@ def test_sonicmoe_charges_the_same_work_as_the_builtin(fake):
 
     logits, route_weights, route_ids = _tensor(8, 4), _f32(8, 2), _i32(8, 2)
     offsets, index, h = _i32(5), _i32(16), _tensor(16, 48)
+    assert _count(ops.routing_counts, offsets) == 0
+    assert (
+        _count(ops.sonicmoe_up_fwd, h2, w13, offsets, index, index, top_k, None, None)
+        == up + activation
+    )
+    for need_weight in (False, True):
+        assert _count(
+            ops.sonicmoe_up_bwd,
+            h,
+            h2,
+            w13,
+            offsets,
+            index,
+            index,
+            top_k,
+            None,
+            need_weight,
+        ) == up * (1 + int(need_weight))
     residuals = (logits, route_weights, route_ids, offsets, index, index, index, h)
     assert (
         _count(
@@ -649,7 +667,11 @@ def test_fused_mhc_pre_counts_frozen_projection_and_sinkhorn_replay(fake):
 def test_split_convolution_counts_logical_work_without_packing(fake):
     q, k, v = _tensor(8, 7), _tensor(8, 11), _tensor(8, 13)
     packed, weight, cu = _tensor(8, 31), _tensor(31, 1, 4), _i64(3)
-    for entrypoint, weight_gradient in (("forward", True), ("backward", True), ("backward", False)):
+    for entrypoint, weight_gradient in (
+        ("forward", True),
+        ("backward", True),
+        ("backward", False),
+    ):
         expected = logical.causal_conv_silu(
             packed, weight, cu, entrypoint=entrypoint, weight_gradient=weight_gradient
         )
@@ -659,5 +681,13 @@ def test_split_convolution_counts_logical_work_without_packing(fake):
         assert actual.logical_flops == expected.logical_flops
         assert actual.logical_bytes_accessed == expected.logical_bytes_accessed
     assert _count(ops.causal_conv_silu_qkv_fla_fwd, q, k, v, weight, cu) == 13 * 8 * 31
-    assert _count(ops.causal_conv_silu_qkv_input_bwd, q, k, v, packed, weight, cu) == 14 * 8 * 31
-    assert estimate_implementation("causal_conv_silu_qkv", q, k, v, weight, cu).logical_flops == 13 * 8 * 31
+    assert (
+        _count(ops.causal_conv_silu_qkv_input_bwd, q, k, v, packed, weight, cu)
+        == 14 * 8 * 31
+    )
+    assert (
+        estimate_implementation(
+            "causal_conv_silu_qkv", q, k, v, weight, cu
+        ).logical_flops
+        == 13 * 8 * 31
+    )

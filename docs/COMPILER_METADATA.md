@@ -62,12 +62,24 @@ residual injection LoRA projection addition and partial RoPE return nothing. Eac
 declares the write in its schema and uses the functional operator's math.
 Ordinary calls and their autograd rules are unchanged.
 
-`sonicmoe_chunking(compute_precision="bf16")` supplies seven operator descriptions,
-including accumulating backward overloads. Sorted expert rows and routing maps
-stay local. Expert counts and parameter gradients are additive. Saving local
-values across a boundary would require per-invocation buffers and metadata;
-these declarations do not provide that representation. A compiler must reject
-such an escape or choose a different cut or retention policy.
+`sonicmoe_chunking(compute_precision="bf16")` describes the base and LoRA
+expert projections, including the accumulating LoRA backward overloads.
+Both paths expose softmax routing in token order. A chunk reuses the
+chosen expert IDs and scores, builds its own permutation, and restores
+token order before returning output or input gradients. The base SonicMoE
+up projection still computes SwiGLU in the GEMM epilogue. Its backward
+and the down projection's backward produce additive weight gradients.
+Use a finish rule only with the permutation created inside that loop.
+The built-in grouped GEMM rules in `operator_chunking` follow the same contract.
+
+Sum the per-expert counts and probability sums over chunks. The balancing
+loss is the dot product of the normalized vectors times the expert count.
+Evaluate it once, using the original number of tokens and routes. Retain
+the completed histogram for its derivative. Saving sorted rows or indices
+across a chunk boundary would require a segmented representation. Reject
+such a cut or recompute the permutation from the saved decisions. Base
+operators with per-sequence sigmoid balancing or FP8 preparation retain
+their own contracts.
 
 `compute_precision="fp8_block"` supplies five operator descriptions for frozen block-FP8
 bases with BF16 activations/factors. Feature-wise activation quantization stays

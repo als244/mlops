@@ -175,6 +175,7 @@ FORWARD_OPERATORS = {
     "moe_builtin_grouped_gemm_prepare_fwd": moe_composed._prepare_op,
     "moe_builtin_grouped_gemm_finish_fwd": moe_composed._finish_op,
     "moe_sonicmoe_fwd": sonicmoe_moe._forward_op,
+    "sonicmoe_up_fwd": sonicmoe_moe_composed.up.project,
     "moe_sonicmoe_prepare_fwd": sonicmoe_moe_composed._prepare_op,
     "moe_sonicmoe_prepare_activated_fwd": sonicmoe_moe_composed._prepare_activated_op,
     "moe_sonicmoe_finish_fwd": sonicmoe_moe_composed._finish_op,
@@ -243,6 +244,7 @@ BACKWARD_OPERATORS = {
     "moe_builtin_grouped_gemm_prepare_bwd",
     "moe_builtin_grouped_gemm_finish_bwd",
     "moe_sonicmoe_bwd",
+    "sonicmoe_up_bwd",
     "moe_sonicmoe_prepare_bwd",
     "moe_sonicmoe_finish_bwd",
     "partial_rope_builtin_triton_bwd",
@@ -277,6 +279,7 @@ AUXILIARY_OPERATORS = {
     "lora_sonicmoe_up_bwd_accumulate": sonicmoe_lora_destinations.accumulate_up,
     "lora_sonicmoe_down_bwd_accumulate": sonicmoe_lora_destinations.accumulate_down,
     "lora_assignment_layout": lora_routing.layout,
+    "routing_counts": lora_routing.routing_counts,
     "sonicmoe_routing_metadata": sonicmoe_moe.routing_metadata,
     "prepare_packed_sequence_metadata": _prepare_op,
     "adamw": _functional_op,
@@ -610,6 +613,17 @@ def _sonicmoe_prepare_args(weight_grad_dtype=None, compute_precision="native"):
         *(arguments[index] for index in (0, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)),
         arguments[16][: _components_per_weight(compute_precision)],
     )
+
+
+def _sonicmoe_up_args(weight_grad_dtype=None):
+    args = _sonicmoe_prepare_args(weight_grad_dtype)
+    x, _, weight, _, top_k = args[:5]
+    flat = x.reshape(-1, x.shape[-1])
+    ids = torch.arange(flat.shape[0] * top_k, device=x.device, dtype=torch.int32)
+    offsets, gather, _, reverse = sonicmoe_moe.routing_metadata(
+        ids.view(-1, top_k) % weight.shape[0], weight.shape[0]
+    )
+    return flat, weight, offsets, gather, reverse, top_k, weight_grad_dtype, None
 
 
 def _sonicmoe_prepare_activated_args():
@@ -1099,6 +1113,7 @@ OPCHECK_CASES = (
     ("moe_prepare", moe_composed._prepare_op, _moe_prepare_args),
     ("moe_finish", moe_composed._finish_op, _moe_finish_args),
     ("moe_sonicmoe", sonicmoe_moe._forward_op, _sonicmoe_moe_args),
+    ("sonicmoe_up", sonicmoe_moe_composed.up.project, _sonicmoe_up_args),
     ("moe_sonicmoe_prepare", sonicmoe_moe_composed._prepare_op, _sonicmoe_prepare_args),
     (
         "moe_sonicmoe_prepare_activated",

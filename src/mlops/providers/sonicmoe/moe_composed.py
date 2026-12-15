@@ -1,4 +1,4 @@
-"""Trace-visible routed MoE through SonicMoE's kernels, as two opaque regions.
+"""Trace-visible routed MoE through SonicMoE's routing and projection kernels.
 
 The BF16 up projection returns both its pre-activation and the SwiGLU from
 its GEMM epilogue. The down projection consumes SwiGLU in forward. Its fused
@@ -25,7 +25,8 @@ from ..moe_common import (
     routing_statistics,
     skipped_gradient,
 )
-from . import fp8
+from ..routed_rows import route_tokens, summarize
+from . import fp8, up
 from .moe import (
     activation,
     down_backward,
@@ -33,6 +34,7 @@ from .moe import (
     metadata,
     normalized,
     residual_fakes,
+    routing_metadata,
     statistic_fakes,
     up_backward,
     up_projection,
@@ -902,15 +904,8 @@ def apply(
     compute_precision=None,
     swiglu_limit=None,
 ):
-    rows = h2.numel() // h2.shape[-1]
-    normalized_lengths = (rows,) if lengths is None else tuple(int(x) for x in lengths)
     precision, w13_experts, w2_experts, grad_dtype = fp8.prepare(
         compute_precision, w13_experts, w2_experts, h2.dtype
-    )
-    bias = (
-        torch.empty(0, dtype=h2.dtype, device=h2.device)
-        if router_bias is None
-        else router_bias
     )
     base = _production_shared_base(
         h2,
@@ -921,38 +916,79 @@ def apply(
         shared_mode,
         swiglu_limit,
     )
-    prepare_inputs = (
-        h2,
-        router_weight,
-        w13_experts,
-        bias,
-        int(top_k),
-        routing_mode,
-        int(n_group),
-        int(topk_group),
-        float(routed_scaling),
-        list(normalized_lengths),
-        current_route_weight_precision(),
-        grad_dtype,
+    # Batch-balanced BF16 routes have additive token statistics.
+    # Preserve the segment-aware or quantized preparation otherwise.
+    split_routing = (
+        precision not in fp8.PRECISIONS and routing_mode != "sigmoid_noaux_tc"
     )
-    if precision in fp8.PRECISIONS:
-        prepared = _prepare_op(*prepare_inputs, precision, [])
-        activated = None
+    if split_routing:
+        flat = h2.reshape(-1, h2.shape[-1]).contiguous()
+        logits, route_weights, ids = route_tokens(
+            flat,
+            router_weight,
+            top_k=top_k,
+            routing_mode=routing_mode,
+            router_bias=router_bias,
+            n_group=n_group,
+            topk_group=topk_group,
+            routed_scaling=routed_scaling,
+            lengths=lengths,
+        )
+        offsets, gather, scatter, reverse = routing_metadata(
+            ids, router_weight.shape[0]
+        )
+        h, activated = up.project(
+            flat,
+            w13_experts,
+            offsets,
+            gather,
+            reverse,
+            int(top_k),
+            grad_dtype,
+            swiglu_limit,
+        )
     else:
-        *prepared, activated = _prepare_activated_op(*prepare_inputs, swiglu_limit)
-    (
-        aux,
-        counts,
-        probability_sum,
-        _,
-        route_weights,
-        _,
-        offsets,
-        gather,
-        scatter,
-        reverse,
-        h,
-    ) = prepared
+        rows = h2.numel() // h2.shape[-1]
+        normalized_lengths = (
+            (rows,) if lengths is None else tuple(int(x) for x in lengths)
+        )
+        bias = (
+            torch.empty(0, dtype=h2.dtype, device=h2.device)
+            if router_bias is None
+            else router_bias
+        )
+        prepare_inputs = (
+            h2,
+            router_weight,
+            w13_experts,
+            bias,
+            int(top_k),
+            routing_mode,
+            int(n_group),
+            int(topk_group),
+            float(routed_scaling),
+            list(normalized_lengths),
+            current_route_weight_precision(),
+            grad_dtype,
+        )
+        if precision in fp8.PRECISIONS:
+            prepared = _prepare_op(*prepare_inputs, precision, [])
+            activated = None
+        else:
+            *prepared, activated = _prepare_activated_op(*prepare_inputs, swiglu_limit)
+        (
+            aux,
+            counts,
+            probability_sum,
+            _,
+            route_weights,
+            _,
+            offsets,
+            gather,
+            scatter,
+            reverse,
+            h,
+        ) = prepared
     output = _finish_op(
         h,
         w2_experts,
@@ -969,6 +1005,10 @@ def apply(
         [],
         activated,
     )
+    if split_routing:
+        return output, *summarize(
+            logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
+        )
     return output, aux, counts, probability_sum
 
 

@@ -146,7 +146,7 @@ def routing_metadata(
     route_ids: torch.Tensor, experts: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`metadata` as a functional operator, for compositions that route in
-    the traced graph (expert LoRA): SonicMoE's kernel writes into the
+    the traced graph: SonicMoE's kernel writes into the
     buffers it is handed, which a traced graph would carry as a mutating
     operator."""
     return metadata(route_ids, int(experts))

@@ -9,6 +9,7 @@ from ..providers.expert_weights import (
     dequantize_expert_weights,
     has_block_experts,
 )
+from ..providers.routed_rows import route_tokens, summarize
 from ..swiglu import swiglu
 from . import shared_outer
 from .block_projection import block_projection
@@ -17,9 +18,6 @@ from .routing import (
     combine_rows,
     dispatch_rows,
     layout,
-    routing,
-    routing_logits,
-    statistics,
 )
 
 
@@ -228,20 +226,18 @@ def grouped_experts(
     if not has_block_experts(gate_up, down):
         gate_up, down = dequantize_expert_weights(gate_up, down, dtype=hidden.dtype)
     flat = hidden.reshape(-1, hidden.shape[-1])
-    logits = routing_logits(flat, router_weight)
-    weights, ids = routing(
-        logits,
-        top_k,
-        routing_mode,
-        bias=router_bias,
+    logits, weights, ids = route_tokens(
+        flat,
+        router_weight,
+        top_k=top_k,
+        routing_mode=routing_mode,
+        router_bias=router_bias,
         n_group=n_group,
         topk_group=topk_group,
         routed_scaling=routed_scaling,
+        lengths=lengths,
     )
     order, offsets, slots = layout(ids, gate_up.shape[0])
-    auxiliary, counts, probability_sum = statistics(
-        logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
-    )
     x = dispatch_rows(flat, order, slots)
     shared = (
         gate_factors is not None
@@ -278,4 +274,6 @@ def grouped_experts(
             scale,
             weights=weights,
         )
-    return output.reshape_as(hidden), auxiliary, counts, probability_sum
+    return output.reshape_as(hidden), *summarize(
+        logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
+    )

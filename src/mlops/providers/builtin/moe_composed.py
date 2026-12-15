@@ -1,7 +1,7 @@
-"""Trace-visible routed-MoE composition built from two opaque kernel regions.
+"""Trace-visible routed-MoE composition with separate expert projections.
 
 The public :func:`mlops.moe` operation remains unchanged.  This provider keeps
-the residual-producing routing/up-projection region separate from the
+routing and the up projection separate from the
 activation/down-projection/combine region so AOTAutograd can rematerialize the
 former without replaying the latter.
 """
@@ -34,6 +34,8 @@ from ...kernels.swiglu import (
     swiglu_packed_backward_out,
     swiglu_packed_forward,
 )
+from ...lora.grouped import grouped_linear
+from ...lora.routing import dispatch_rows, layout
 from ...moe import _production_shared_base
 from ..expert_weights import (
     bf16_compute_support,
@@ -48,6 +50,7 @@ from ..moe_common import (
     routing_statistics,
     skipped_gradient,
 )
+from ..routed_rows import route_tokens, summarize
 from .moe import supports as common_support
 
 
@@ -852,14 +855,7 @@ def apply(
     w13_experts, w2_experts = dequantize_expert_weights(
         w13_experts, w2_experts, dtype=h2.dtype
     )
-    rows = h2.numel() // h2.shape[-1]
-    normalized_lengths = (rows,) if lengths is None else tuple(int(x) for x in lengths)
     grad_dtype = weight_gradient_dtype()
-    bias = (
-        torch.empty(0, dtype=h2.dtype, device=h2.device)
-        if router_bias is None
-        else router_bias
-    )
     base = _production_shared_base(
         h2,
         residual,
@@ -869,31 +865,60 @@ def apply(
         shared_mode,
         swiglu_limit,
     )
-    (
-        aux,
-        counts,
-        probability_sum,
-        _logits,
-        route_weights,
-        _route_ids,
-        order,
-        offsets,
-        slots,
-        h13,
-    ) = _prepare_op(
-        h2,
-        router_weight,
-        w13_experts,
-        bias,
-        int(top_k),
-        routing_mode,
-        int(n_group),
-        int(topk_group),
-        float(routed_scaling),
-        list(normalized_lengths),
-        current_route_weight_precision(),
-        grad_dtype,
-    )
+    # Batch-balanced BF16 routes have additive token statistics.
+    # Preserve the segment-aware or quantized preparation otherwise.
+    split_routing = h2.dtype == torch.bfloat16 and routing_mode != "sigmoid_noaux_tc"
+    if split_routing:
+        flat = h2.reshape(-1, h2.shape[-1]).contiguous()
+        logits, route_weights, ids = route_tokens(
+            flat,
+            router_weight,
+            top_k=top_k,
+            routing_mode=routing_mode,
+            router_bias=router_bias,
+            n_group=n_group,
+            topk_group=topk_group,
+            routed_scaling=routed_scaling,
+            lengths=lengths,
+        )
+        order, offsets, slots = layout(ids, router_weight.shape[0])
+        dispatched = dispatch_rows(flat, order, slots)
+        h13 = grouped_linear(dispatched, w13_experts, offsets)
+    else:
+        rows = h2.numel() // h2.shape[-1]
+        normalized_lengths = (
+            (rows,) if lengths is None else tuple(int(x) for x in lengths)
+        )
+        bias = (
+            torch.empty(0, dtype=h2.dtype, device=h2.device)
+            if router_bias is None
+            else router_bias
+        )
+        (
+            aux,
+            counts,
+            probability_sum,
+            _logits,
+            route_weights,
+            _route_ids,
+            order,
+            offsets,
+            slots,
+            h13,
+        ) = _prepare_op(
+            h2,
+            router_weight,
+            w13_experts,
+            bias,
+            int(top_k),
+            routing_mode,
+            int(n_group),
+            int(topk_group),
+            float(routed_scaling),
+            list(normalized_lengths),
+            current_route_weight_precision(),
+            grad_dtype,
+        )
     output = _finish_op(
         h13,
         w2_experts,
@@ -906,6 +931,10 @@ def apply(
         grad_dtype,
         None if swiglu_limit is None else float(swiglu_limit),
     )
+    if split_routing:
+        return output, *summarize(
+            logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
+        )
     return output, aux, counts, probability_sum
 
 

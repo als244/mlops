@@ -2,7 +2,9 @@
 
 import torch
 
+from ..dispatch.context import weight_gradient_dtype
 from ..dispatch.costs import flop_formula
+from ..expert_parallel.parameters import BF16ComputeWeight, dispatch_bf16_storage
 from ..kernels.moe_dispatch import (
     combine,
     combine_backward,
@@ -18,16 +20,17 @@ from ..kernels.router import (
 )
 
 
-# The router's logits as an operator with its own backward: `routed_logits`'s
-# autograd.Function is lost to torch.export, and the multiply it wraps (bf16
-# operands, fp32 sums and output) has no derivative of its own.
+# Keep the original overload names for existing graphs. The optional
+# gradient dtype is captured at dispatch, before tracing the backward.
 @torch.library.custom_op("mlops::lora_router_logits", mutates_args=())
-def _router_logits(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _router_logits(
+    hidden: torch.Tensor, weight: torch.Tensor, grad_dtype: torch.dtype | None = None
+) -> torch.Tensor:
     return router_logits(hidden, weight)
 
 
 @_router_logits.register_fake
-def _router_logits_fake(hidden, weight):
+def _router_logits_fake(hidden, weight, grad_dtype=None):
     return hidden.new_empty((hidden.shape[0], weight.shape[0]), dtype=torch.float32)
 
 
@@ -38,44 +41,56 @@ def _router_logits_backward(
     weight: torch.Tensor,
     need_hidden: bool,
     need_weight: bool,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     grad = grad.contiguous()
     return (
         router_input_gradient(grad, weight, hidden)
         if need_hidden
         else hidden.new_empty(0),
-        router_weight_gradient(grad, hidden, weight.dtype)
+        router_weight_gradient(grad, hidden, grad_dtype or weight.dtype)
         if need_weight
         else weight.new_empty(0),
     )
 
 
 @_router_logits_backward.register_fake
-def _router_logits_backward_fake(grad, hidden, weight, need_hidden, need_weight):
+def _router_logits_backward_fake(
+    grad, hidden, weight, need_hidden, need_weight, grad_dtype=None
+):
     del grad
     return (
         torch.empty_like(hidden) if need_hidden else hidden.new_empty(0),
-        torch.empty_like(weight) if need_weight else weight.new_empty(0),
+        torch.empty_like(weight, dtype=grad_dtype)
+        if need_weight
+        else weight.new_empty(0),
     )
 
 
 def _router_logits_context(ctx, inputs, output):
     del output
-    ctx.save_for_backward(*inputs)
+    hidden, weight, grad_dtype = inputs
+    ctx.save_for_backward(hidden, weight)
+    ctx.grad_dtype = grad_dtype or weight.dtype
 
 
 def _router_logits_autograd(ctx, grad):
     hidden, weight = ctx.saved_tensors
-    need_hidden, need_weight = ctx.needs_input_grad
+    need_hidden, need_weight = ctx.needs_input_grad[:2]
     grad_hidden, grad_weight = _router_logits_backward(
-        grad, hidden, weight, bool(need_hidden), bool(need_weight)
+        grad, hidden, weight, bool(need_hidden), bool(need_weight), ctx.grad_dtype
     )
     return (
         grad_hidden if need_hidden else None,
         grad_weight if need_weight else None,
+        None,
     )
 
 
+_router_logits.register_torch_dispatch(BF16ComputeWeight, dispatch_bf16_storage)
+_router_logits_backward.register_torch_dispatch(
+    BF16ComputeWeight, dispatch_bf16_storage
+)
 _router_logits.register_autograd(
     _router_logits_autograd, setup_context=_router_logits_context
 )
@@ -85,7 +100,7 @@ def routing_logits(hidden, weight):
     """`mlops.kernels.router`'s logits ``[rows, E]`` (operands at the
     activation's dtype, fp32 sums and output) as a traced graph keeps them:
     one operator, its backward registered."""
-    return _router_logits(hidden, weight)
+    return _router_logits(hidden, weight, weight_gradient_dtype())
 
 
 @torch.library.custom_op("mlops::lora_route", mutates_args=())
@@ -302,19 +317,39 @@ def routing(
     )
 
 
+@torch.library.custom_op("mlops::routing_counts", mutates_args=())
+def routing_counts(offsets: torch.Tensor) -> torch.Tensor:
+    """Counts in expert order, independent of the order of the routed rows."""
+    return (offsets[1:] - offsets[:-1]).long()
+
+
+@routing_counts.register_fake
+def _counts_fake(offsets):
+    return offsets.new_empty((offsets.shape[0] - 1,), dtype=torch.int64)
+
+
+# The probability-sum cotangent uses the full-batch histogram even when
+# backward rebuilds the permutation on just a subset of the tokens.
+torch.ops.mlops.routing_counts.default.retain_for_backward = True
+
+
 def statistics(logits, ids, offsets, *, routing_mode, lengths=None):
     """``(aux, counts, probability_sum)`` as `mlops.moe` reports them, in
     differentiable operations on ``logits``: the softmax modes balance the
     whole batch, ``"sigmoid_noaux_tc"`` every sequence of ``lengths`` (all
-    rows one sequence when ``None``) on its own."""
+    rows one sequence when ``None``) on its own. Call after the last
+    projection so the global reduction can follow the local row loop."""
     experts = logits.shape[1]
-    counts = (offsets[1:] - offsets[:-1]).long()
+    counts = routing_counts(offsets)
     if routing_mode != "sigmoid_noaux_tc":
         probabilities = logits.float().softmax(-1)
-        auxiliary = (
-            experts * ((counts.float() / ids.numel()) * probabilities.mean(0)).sum()
+        # Counts and probability sums are additive over token chunks. Their
+        # inner product must run once over the completed expert vectors.
+        probability_sum = probabilities.sum(0)
+        auxiliary = experts * torch.dot(
+            counts.float() / ids.numel(), probability_sum / logits.shape[0]
         )
-        return auxiliary, counts, probabilities.sum(0)
+        return auxiliary, counts, probability_sum
     from ..providers.moe_common import routing_statistics
 
     rows = logits.shape[0]
@@ -336,7 +371,7 @@ def combine_rows(y, order, slots, weights, residual=None):
     return _combine(y, order, slots, weights, residual)
 
 
-@flop_formula(layout, _dispatch)
+@flop_formula(layout, _dispatch, routing_counts)
 def _gather_flops(*args, out_val=None, **kwargs):
     return 0
 
@@ -362,14 +397,14 @@ def _combine_backward_flops(grad, y, order, slots, weights, out_val=None):
 
 
 @flop_formula(_router_logits)
-def _router_logits_flops(hidden, weight, out_val=None):
+def _router_logits_flops(hidden, weight, grad_dtype=None, out_val=None):
     del out_val
     return 2 * hidden.shape[0] * hidden.shape[1] * weight.shape[0]
 
 
 @flop_formula(_router_logits_backward)
 def _router_logits_backward_flops(
-    grad, hidden, weight, need_hidden, need_weight, out_val=None
+    grad, hidden, weight, need_hidden, need_weight, grad_dtype=None, out_val=None
 ):
     del grad, out_val
     # The weight's gradient takes two products (the cotangent's bf16 pieces).

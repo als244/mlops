@@ -40,7 +40,7 @@ assert not torch.cuda.is_initialized()
 def test_precision_domains_and_local_state_are_explicit():
     bf16 = {c.target: c for c in sonicmoe_chunking()}
     fp8 = sonicmoe_chunking(compute_precision="fp8_block")
-    assert len(bf16) == 7 and len(fp8) == 5
+    assert len(bf16) == 11 and len(fp8) == 5
     for c in fp8:
         assert "accumulate" not in c.target
         assert c.output_axes == bf16[c.target].output_axes

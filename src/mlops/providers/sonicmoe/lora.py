@@ -59,7 +59,7 @@ from ...dispatch.costs import flop_formula
 from ...dispatch.registry import SupportResult
 from ...kernels.moe_dispatch import combine, dispatch_backward
 from ...kernels.moe_grouped_gemm import paired_mm, paired_wgrad
-from ...lora.routing import routing, routing_logits, statistics
+from ..routed_rows import route_tokens, summarize
 from . import bf16, fp8
 from .moe import CAPABILITIES, ROW_ALIGNMENT, available, kernels, routing_metadata
 
@@ -1192,21 +1192,18 @@ def expert_lora(
         compute_precision, gate_up, down, hidden.dtype
     )
     flat = hidden.reshape(-1, hidden.shape[-1]).contiguous()
-    logits = routing_logits(flat, router_weight)
-    weights, ids = routing(
-        logits,
-        top_k,
-        routing_mode,
-        bias=router_bias,
+    logits, weights, ids = route_tokens(
+        flat,
+        router_weight,
+        top_k=top_k,
+        routing_mode=routing_mode,
+        router_bias=router_bias,
         n_group=n_group,
         topk_group=topk_group,
         routed_scaling=routed_scaling,
+        lengths=lengths,
     )
-    experts = gate_up.shape[0]
-    offsets, gather, scatter, reverse = routing_metadata(ids.to(torch.int32), experts)
-    auxiliary, counts, probability_sum = statistics(
-        logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
-    )
+    offsets, gather, scatter, reverse = routing_metadata(ids, gate_up.shape[0])
     dtype = flat.dtype
     h, activated, _z = sonicmoe_up(
         flat,
@@ -1236,7 +1233,9 @@ def expert_lora(
         grad_dtype=grad_dtype,
         swiglu_limit=swiglu_limit,
     )
-    return output.reshape_as(hidden), auxiliary, counts, probability_sum
+    return output.reshape_as(hidden), *summarize(
+        logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
+    )
 
 
 __all__ = [
