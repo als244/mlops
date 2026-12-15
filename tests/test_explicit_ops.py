@@ -138,6 +138,23 @@ def test_explicit_rms_norm_matches_registered_autograd_vjp():
     assert x.grad is None and weight.grad is None
 
 
+def test_layer_norm_rounds_only_after_affine():
+    x = torch.tensor([[1.5, 2, 0, -0.25], [-1, 3, 1.25, -4]], dtype=torch.bfloat16)
+    weight = torch.tensor([1.25, 0.75, -0.5, 3.5], dtype=x.dtype)
+    bias = torch.tensor([-1, 0.25, 3, -0.75], dtype=x.dtype)
+    grad = torch.tensor([[2, -0.125, 0, 3.5], [-1, 1, 4.5, 0.5]], dtype=x.dtype)
+    inputs = [t.float().requires_grad_() for t in (x, weight, bias)]
+    expected = torch.nn.functional.layer_norm(inputs[0], (4,), *inputs[1:])
+    expected_grads = torch.autograd.grad(expected, inputs, grad.float())
+
+    actual, mean, rstd = explicit.layer_norm.forward(x, weight, bias)
+    grads = explicit.layer_norm.backward(grad, x, weight, mean, rstd)
+    assert torch.equal(actual, expected.bfloat16())
+    assert torch.equal(semantic_layer_norm(x, weight, bias), actual)
+    for got, want in zip(grads, expected_grads, strict=True):
+        assert torch.equal(got, want.bfloat16())
+
+
 def test_explicit_layer_norm_matches_registered_autograd_vjp():
     torch.manual_seed(2)
     x = torch.randn(5, 16, requires_grad=True)

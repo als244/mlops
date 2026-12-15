@@ -6,9 +6,14 @@ import torch
 
 from ...dispatch import logical_costs as logical
 from ...dispatch.context import weight_gradient_dtype
-from ...dispatch.costs import flop_formula
+from ...dispatch.costs import CostHints, flop_formula
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
-from ...kernels.layer_norm import layer_norm_backward, layer_norm_forward
+from ...kernels.layer_norm import (
+    _MAX_ROW,
+    _ROWS_PER_PROGRAM,
+    layer_norm_backward,
+    layer_norm_forward,
+)
 
 
 def _supports(x, weight, bias=None, _eps=1e-5, *, surface, **_kwargs):
@@ -23,6 +28,55 @@ def _supports(x, weight, bias=None, _eps=1e-5, *, surface, **_kwargs):
     if bias is not None and bias.shape != weight.shape:
         return SupportResult.no("bias must match weight")
     return SupportResult.yes()
+
+
+def _estimate(x, weight, bias=None, eps=1e-5, *, entrypoint, **_kwargs):
+    """Count tensor traffic before caching, excluding allocator rounding."""
+    del eps
+    elements, width = x.numel(), x.shape[-1]
+    rows = elements // width
+    stats = 8 * rows
+    if entrypoint == "forward":
+        # Wide rows stream x for mean, variance and output. Ordinary rows
+        # reuse both x and its centered value in registers.
+        wide = width > _MAX_ROW
+        affine = weight.nbytes + (0 if bias is None else bias.nbytes)
+        return CostHints(
+            implementation_flops=(6 + int(wide) + int(bias is not None)) * elements
+            + 4 * rows,
+            implementation_bytes_accessed=(4 if wide else 2) * x.nbytes
+            + rows * affine
+            + stats,
+            workspace_bytes=0,
+            notes=(
+                "Row statistics are saved outputs. Each row reads the affine parameters.",
+            ),
+        )
+    groups = (rows + _ROWS_PER_PROGRAM - 1) // _ROWS_PER_PROGRAM
+    slots = groups * _ROWS_PER_PROGRAM
+    partials = 2 * groups * width * 4
+    grad_dtype = weight_gradient_dtype() or weight.dtype
+    cast = grad_dtype != torch.float32
+    # Two passes over x and dy. Each row slot reads the gain twice and
+    # updates both FP32 partials. Zero-fill and final reduction touch each
+    # partial once. At most one FP32 reduction result awaits a cast.
+    traffic = (
+        5 * x.nbytes
+        + stats
+        + slots * (2 * weight.nbytes + 16 * width)
+        + 2 * partials
+        + 2 * width * grad_dtype.itemsize
+        + (16 * width if cast else 0)
+    )
+    return CostHints(
+        implementation_flops=16 * elements + 2 * rows + 2 * max(groups - 1, 0) * width,
+        implementation_bytes_accessed=traffic,
+        workspace_bytes=partials + (4 * width if cast else 0),
+        notes=(
+            "Assumes a contiguous cotangent. Both affine gradients are produced, even without bias.",
+            "Excludes reduction-library scratch and allocator rounding.",
+        ),
+    )
 
 
 def forward(x, weight, bias=None, eps=1e-5):
@@ -130,6 +184,7 @@ IMPLEMENTATION = register_implementation(
         priority=100,
         deterministic=True,
         supports=_supports,
+        estimate=_estimate,
         apply=apply,
         forward=forward,
         backward=backward,

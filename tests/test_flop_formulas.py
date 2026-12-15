@@ -17,6 +17,7 @@ from mlops.dispatch import (
     estimate_implementation,
     has_flop_formula,
     implementation_registry,
+    weight_gradients_at,
 )
 from mlops.dispatch import logical_costs as logical
 from mlops.dispatch.costs import operation_estimators
@@ -150,6 +151,33 @@ def test_normalizations_count_a_few_operations_per_element(fake):
         _count(gated_backward, wide, wide, wide, weight, _f32(16), 1e-5)
         == 18 * 256 + 16
     )
+
+
+@pytest.mark.parametrize("rows,width", [(1600, 1152), (65, 8193)])
+def test_layer_norm_traffic_and_workspace(fake, rows, width):
+    x = torch.empty(rows, width, device="cuda", dtype=torch.bfloat16)
+    scale = torch.empty(width, device="cuda", dtype=x.dtype)
+    forward = estimate_implementation("layer_norm", x, scale, scale)
+    assert forward.has_roofline_estimate
+    assert forward.logical_flops == 8 * rows * width + 4 * rows
+    assert forward.logical_bytes_accessed == 2 * x.nbytes + 4 * width + 8 * rows
+    assert forward.workspace_bytes == 0
+    passes = 1 if width == 1152 else 3
+    assert forward.implementation_bytes_accessed == (
+        (passes + 1) * x.nbytes + rows * (4 * width + 8)
+    )
+    partials = 8 * width * ((rows + 63) // 64)
+    for dtype in (torch.bfloat16, torch.float32):
+        with weight_gradients_at(dtype):
+            backward = estimate_implementation(
+                "layer_norm", x, scale, scale, entrypoint="backward"
+            )
+        assert backward.has_roofline_estimate
+        assert backward.logical_bytes_accessed == (
+            3 * x.nbytes + scale.nbytes + 2 * width * dtype.itemsize + 8 * rows
+        )
+        result = 4 * width if dtype == torch.bfloat16 else 0
+        assert backward.workspace_bytes == partials + result
 
 
 def test_activations_count_the_same_work_in_every_variant(fake):

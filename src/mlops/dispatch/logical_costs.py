@@ -92,14 +92,13 @@ def layer_norm(
             logical_bytes_accessed=2 * activation + affine + 8 * rows,
             notes=("mean and rstd are written once per row at fp32",),
         )
+    grad_dtype = weight_gradient_dtype() or weight.dtype
+    grad_bytes = (1 + int(bias is not None)) * weight.numel() * grad_dtype.itemsize
     return CostHints(
         logical_flops=12 * elements + 2 * rows,
-        logical_bytes_accessed=3 * activation + 2 * affine + 8 * rows,
+        logical_bytes_accessed=3 * activation + _bytes(weight) + grad_bytes + 8 * rows,
         notes=(
-            (
-                "backward reads dy, x, weight, mean and rstd; "
-                "writes dx and the affine gradients"
-            ),
+            "backward reads dy, x, weight and statistics and writes dx and affine gradients",
         ),
     )
 

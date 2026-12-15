@@ -352,7 +352,10 @@ layer_norm(
 
 **Purpose**
 
-Applies final-dimension LayerNorm with optional affine bias.
+Applies final-dimension LayerNorm with optional affine bias. For BF16 and FP16
+inputs, normalization, scale and bias stay in FP32 until the output is stored.
+The input and affine gradients also use FP32 products and reductions before
+conversion to their output dtypes.
 
 **Parameters**
 
@@ -382,6 +385,16 @@ one is set. No input is mutated.
 **Implementations**
 
 `builtin.layer_norm.triton` (default) or `native_torch.layer_norm`.
+The CUDA implementation uses one program per row and picks the reduction
+width from the feature count. Independent compilations use the same reduction
+order for the same input layout on the same device. Other operators, including
+the preceding residual addition, can still differ in their rounding.
+
+The Triton cost estimate counts the saved row statistics as forward outputs.
+Forward needs no temporary workspace. For a contiguous output gradient,
+backward allocates two FP32 partial vectors per group of 64 rows and one
+temporary FP32 vector if the affine gradients need conversion. Its traffic
+estimate counts loads and stores before cache effects.
 
 **Example**
 

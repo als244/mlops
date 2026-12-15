@@ -193,7 +193,9 @@ backward(
 ) -> tuple[Tensor[...,D], Tensor[D], Tensor[D]]
 ```
 
-Forward returns `(output, mean, rstd)` with FP32 statistics. Backward returns
+Forward returns `(output, mean, rstd)` with FP32 statistics. For lower-precision
+inputs, the affine calculation uses the FP32 normalized value. Backward
+reconstructs that value from the saved statistics and returns
 `(grad_x, grad_weight, grad_bias)`. The affine-bias gradient is always
 computed; discard it when forward used `bias=None`.
 

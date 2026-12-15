@@ -11,10 +11,6 @@ from mlops.dispatch import use_implementation
 from mlops.embedding import embedding
 from mlops.flash_attention import flash_attention
 from mlops.head import head_loss
-from mlops.kernels.layer_norm import (
-    layer_norm_backward,
-    layer_norm_forward,
-)
 from mlops.kernels.moe_router import (
     route,
     routing_override,
@@ -25,6 +21,7 @@ from mlops.kernels.rms_norm import (
 )
 from mlops.kernels.swiglu import swiglu_backward
 from mlops.l2_norm import l2_norm
+from mlops.layer_norm import layer_norm
 from mlops.rms_norm import rms_norm
 from mlops.rope import rope
 
@@ -79,31 +76,30 @@ def test_rmsnorm_triton_casts_match_raw_parameter_gradient():
     assert _cosine_similarity(x.grad, grad_x) > 0.99999999
 
 
-def test_layernorm_triton_casts_match_raw_affine_gradients():
+@pytest.mark.parametrize("width,with_bias", [(1024, False), (1152, True), (8193, True)])
+def test_layernorm_fp32_affine_and_gradients(width, with_bias):
     torch.manual_seed(8102)
-    x = torch.randn(80, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.randn(1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    bias = torch.randn(1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(80, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn_like(weight, requires_grad=True) if with_bias else None
     grad = torch.randn_like(x)
-    x_float = x.float()
-    mean = x_float.mean(-1, keepdim=True)
-    rstd = torch.rsqrt((x_float - mean).square().mean(-1, keepdim=True) + 1e-5)
-    normalized = ((x_float - mean) * rstd).to(x.dtype)
-    output = ((normalized * weight).to(x.dtype) + bias).to(x.dtype)
-    output.backward(grad)
-
-    with torch.no_grad(), use_implementation(
-        "layer_norm", "builtin.layer_norm.triton"
-    ):
-        _optimized, saved_mean, saved_rstd = layer_norm_forward(
-            x.detach(), weight.detach(), bias.detach(), 1e-5
-        )
-        grad_x, grad_weight, grad_bias = layer_norm_backward(
-            grad, x.detach(), weight.detach(), saved_mean, saved_rstd
-        )
-    assert torch.equal(weight.grad, grad_weight)
-    assert torch.equal(bias.grad, grad_bias)
-    assert _cosine_similarity(x.grad, grad_x) > 0.99999999
+    expected = torch.nn.functional.layer_norm(
+        x.float(),
+        (width,),
+        weight.float(),
+        None if bias is None else bias.float(),
+        1e-6,
+    ).to(x.dtype)
+    expected.backward(grad)
+    with use_implementation("layer_norm", "builtin.layer_norm.triton"):
+        actual = layer_norm(x, weight, bias, 1e-6)
+        inputs = (x, weight, bias) if with_bias else (x, weight)
+        grads = torch.autograd.grad(actual, inputs, grad)
+    assert _relative_l2(actual, expected) < 3e-4
+    assert _relative_l2(grads[0], x.grad) < 3e-4
+    assert _relative_l2(grads[1], weight.grad) < 3e-4
+    if with_bias:
+        assert torch.equal(grads[2], bias.grad)
 
 
 def test_swiglu_triton_backward_is_bit_identical_to_raw_autograd():

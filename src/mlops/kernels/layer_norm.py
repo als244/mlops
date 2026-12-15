@@ -1,4 +1,4 @@
-"""Fused LayerNorm forward/backward adapted from the production kernel."""
+"""LayerNorm with a fixed per-row reduction and FP32 affine arithmetic."""
 
 from __future__ import annotations
 
@@ -7,82 +7,72 @@ import torch
 try:
     import triton
     import triton.language as tl
-except Exception:  # pragma: no cover
+except Exception:  # noqa: BLE001 - allow CPU use when optional Triton cannot load
     triton = None
     tl = None
 
 
 _BLOCK = 1024
+_MAX_ROW = 8192
 _ROWS_PER_PROGRAM = 64
 
 
 if triton is not None:
 
     @triton.jit
+    def _store_affine(output, weight, bias, columns, mask, normalized):
+        scale = tl.load(weight + columns, mask, 0.0).to(tl.float32)
+        result = normalized * scale
+        if bias is not None:
+            result += tl.load(bias + columns, mask, 0.0).to(tl.float32)
+        tl.store(output + columns, result, mask)
+
+    @triton.jit
     def _forward_kernel(
-        x_ptr,
-        weight_ptr,
-        bias_ptr,
-        output_ptr,
-        mean_ptr,
-        rstd_ptr,
-        width,
+        x,
+        weight,
+        bias,
+        output,
+        means,
+        rstds,
         eps,
-        HAS_BIAS: tl.constexpr,
+        WIDTH: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
+        x += row * WIDTH
+        output += row * WIDTH
         columns = tl.arange(0, BLOCK)
-        total = tl.zeros((BLOCK,), tl.float32)
-        for offset in range(0, width, BLOCK):
-            mask = offset + columns < width
-            value = tl.load(
-                x_ptr + row * width + offset + columns,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-            total += value
-        mean = tl.sum(total) / width
-        squares = tl.zeros((BLOCK,), tl.float32)
-        for offset in range(0, width, BLOCK):
-            mask = offset + columns < width
-            value = tl.load(
-                x_ptr + row * width + offset + columns,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
+        if WIDTH <= BLOCK:
+            # Keep ordinary rows in registers through both reductions and the affine.
+            mask = columns < WIDTH
+            value = tl.load(x + columns, mask, 0.0).to(tl.float32)
+            mean = tl.sum(value, 0) / WIDTH
             centered = tl.where(mask, value - mean, 0.0)
-            squares += centered * centered
-        rstd = 1.0 / tl.sqrt(tl.sum(squares) / width + eps)
-        tl.store(mean_ptr + row, mean)
-        tl.store(rstd_ptr + row, rstd)
-
-        for offset in range(0, width, BLOCK):
-            mask = offset + columns < width
-            value = tl.load(
-                x_ptr + row * width + offset + columns,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-            normalized = (
-                ((value - mean) * rstd).to(output_ptr.dtype.element_ty).to(tl.float32)
-            )
-            weight = tl.load(weight_ptr + offset + columns, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            result = (
-                (normalized * weight).to(output_ptr.dtype.element_ty).to(tl.float32)
-            )
-            if HAS_BIAS:
-                bias = tl.load(bias_ptr + offset + columns, mask=mask, other=0.0).to(
-                    tl.float32
+            rstd = tl.rsqrt(tl.sum(centered * centered, 0) / WIDTH + eps)
+            _store_affine(output, weight, bias, columns, mask, centered * rstd)
+        else:
+            # Bound register use even for widths larger than a Triton block.
+            total = tl.zeros((BLOCK,), tl.float32)
+            for offset in range(0, WIDTH, BLOCK):
+                idx = offset + columns
+                total += tl.load(x + idx, idx < WIDTH, 0.0).to(tl.float32)
+            mean = tl.sum(total, 0) / WIDTH
+            squares = tl.zeros((BLOCK,), tl.float32)
+            for offset in range(0, WIDTH, BLOCK):
+                idx = offset + columns
+                value = tl.load(x + idx, idx < WIDTH, 0.0).to(tl.float32)
+                centered = tl.where(idx < WIDTH, value - mean, 0.0)
+                squares += centered * centered
+            rstd = tl.rsqrt(tl.sum(squares, 0) / WIDTH + eps)
+            for offset in range(0, WIDTH, BLOCK):
+                idx = offset + columns
+                value = tl.load(x + idx, idx < WIDTH, 0.0).to(tl.float32)
+                _store_affine(
+                    output, weight, bias, idx, idx < WIDTH, (value - mean) * rstd
                 )
-                result += bias
-            tl.store(
-                output_ptr + row * width + offset + columns,
-                result.to(output_ptr.dtype.element_ty),
-                mask=mask,
-            )
+        tl.store(means + row, mean)
+        tl.store(rstds + row, rstd)
 
     @triton.jit
     def _backward_kernel(
@@ -96,11 +86,10 @@ if triton is not None:
         partial_bias_ptr,
         rows,
         width,
-        REFERENCE_CASTS: tl.constexpr,
         ROWS_PER_PROGRAM: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        program = tl.program_id(0)
+        program = tl.program_id(0).to(tl.int64)
         columns = tl.arange(0, BLOCK)
         for row_offset in range(ROWS_PER_PROGRAM):
             row = program * ROWS_PER_PROGRAM + row_offset
@@ -128,10 +117,6 @@ if triton is not None:
                 ).to(tl.float32)
                 normalized = (value - mean) * rstd
                 grad_normalized = grad * weight
-                if REFERENCE_CASTS:
-                    grad_normalized = grad_normalized.to(
-                        grad_x_ptr.dtype.element_ty
-                    ).to(tl.float32)
                 sum_grad += tl.where(mask, grad_normalized, 0.0)
                 sum_product += tl.where(mask, grad_normalized * normalized, 0.0)
             correction_1 = tl.sum(sum_grad) / width
@@ -156,14 +141,6 @@ if triton is not None:
                 ).to(tl.float32)
                 normalized = (value - mean) * rstd
                 grad_normalized = grad * weight
-                normalized_for_weight = normalized
-                if REFERENCE_CASTS:
-                    grad_normalized = grad_normalized.to(
-                        grad_x_ptr.dtype.element_ty
-                    ).to(tl.float32)
-                    normalized_for_weight = normalized.to(
-                        grad_x_ptr.dtype.element_ty
-                    ).to(tl.float32)
                 grad_x = rstd * (
                     grad_normalized - correction_1 - normalized * correction_2
                 )
@@ -186,18 +163,7 @@ if triton is not None:
                 )
                 tl.store(
                     weight_partial,
-                    previous_weight
-                    + tl.where(
-                        mask,
-                        (
-                            (grad * normalized_for_weight)
-                            .to(grad_x_ptr.dtype.element_ty)
-                            .to(tl.float32)
-                            if REFERENCE_CASTS
-                            else grad * normalized_for_weight
-                        ),
-                        0.0,
-                    ),
+                    previous_weight + tl.where(mask, grad * normalized, 0.0),
                     mask=offset + columns < width,
                 )
                 tl.store(
@@ -223,14 +189,14 @@ def layer_norm_forward(x, weight, bias, eps):
         _forward_kernel[(rows,)](
             x,
             weight,
-            x if bias is None else bias,
+            bias,
             output,
             mean,
             rstd,
-            width,
             float(eps),
-            HAS_BIAS=bias is not None,
-            BLOCK=_BLOCK,
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width) if width <= _MAX_ROW else _BLOCK,
+            num_warps=4,
         )
         return output, mean, rstd
     x_float = x.reshape(rows, width).float()
@@ -238,12 +204,10 @@ def layer_norm_forward(x, weight, bias, eps):
     rstd_value = torch.rsqrt(
         (x_float - mean_value.unsqueeze(-1)).square().mean(-1) + float(eps)
     )
-    normalized = ((x_float - mean_value.unsqueeze(-1)) * rstd_value.unsqueeze(-1)).to(
-        x.dtype
-    )
-    result = normalized * weight
+    normalized = (x_float - mean_value.unsqueeze(-1)) * rstd_value.unsqueeze(-1)
+    result = normalized * weight.float()
     if bias is not None:
-        result = result + bias
+        result = result + bias.float()
     output.copy_(result.to(x.dtype).reshape_as(x))
     mean.copy_(mean_value)
     rstd.copy_(rstd_value)
@@ -278,7 +242,6 @@ def layer_norm_backward(grad_output, x, weight, mean, rstd, grad_weight_dtype=No
             partials[1],
             rows,
             width,
-            REFERENCE_CASTS=True,
             ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
             BLOCK=_BLOCK,
         )
@@ -290,8 +253,8 @@ def layer_norm_backward(grad_output, x, weight, mean, rstd, grad_weight_dtype=No
         )
     x_float = x.reshape(rows, width).float()
     normalized = (x_float - mean.unsqueeze(-1)) * rstd.unsqueeze(-1)
-    normalized_storage = normalized.to(x.dtype)
-    grad_normalized = (grad_output.reshape(rows, width) * weight).to(x.dtype).float()
+    grad_rows = grad_output.reshape(rows, width).float()
+    grad_normalized = grad_rows * weight.float()
     grad_x.copy_(
         (
             rstd.unsqueeze(-1)
@@ -304,13 +267,9 @@ def layer_norm_backward(grad_output, x, weight, mean, rstd, grad_weight_dtype=No
         .to(x.dtype)
         .reshape_as(x)
     )
-    products = grad_output.reshape(rows, width) * normalized_storage
-    if grad_weight_dtype is None:
-        grad_weight = products.sum(0).to(weight.dtype)
-        grad_bias = grad_output.reshape(rows, width).sum(0).to(weight.dtype)
-    else:
-        grad_weight = products.sum(0, dtype=grad_weight_dtype)
-        grad_bias = grad_output.reshape(rows, width).sum(0, dtype=grad_weight_dtype)
+    output_dtype = weight.dtype if grad_weight_dtype is None else grad_weight_dtype
+    grad_weight = (grad_rows * normalized).sum(0).to(output_dtype)
+    grad_bias = grad_rows.sum(0).to(output_dtype)
     return grad_x, grad_weight, grad_bias
 
 
