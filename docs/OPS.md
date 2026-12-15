@@ -1873,7 +1873,7 @@ The `mlops.groupwise_experts` module accepts rows already sorted by expert. An I
 
 The floating-point CUDA path decodes active weights in output-column tiles and calls the ordinary grouped GEMM in forward and backward. A reusable buffer targets 128 MiB. For predecoded weights, call `mlops.lora.grouped.grouped_linear` directly.
 
-`routed_native_grouped_linear(x, order, slots, payload, scales, offsets, ...)` accepts token-major BF16 and the maps from `mlops.lora.routing.layout`. SM90 and SM120 fuse gathering with activation quantization. With `adapter=A`, the call returns the indexed rank-reducing adapter product and the frozen projection. A base-only call returns `(None, projection)`. Set `keep_rows=True` to request full-width BF16 assignment rows in place of an adapter.
+`routed_native_grouped_linear(x, order, slots, payload, scales, offsets, ...)` accepts token-major BF16 and the maps from `mlops.providers.routed_rows.layout`. SM90 and SM120 fuse gathering with activation quantization. With `adapter=A`, the call returns the indexed rank-reducing adapter product and the frozen projection. A base-only call returns `(None, projection)`. Set `keep_rows=True` to request full-width BF16 assignment rows in place of an adapter.
 
 The `microscaled_expert_linear` registry selects the provider. SM90 uses decoded operands in BF16 MMA. SM120 defaults to block-scaled MMA for NVFP4 and BF16 MMA on decoded MXFP8 operands. An explicit `use_implementation("microscaled_expert_linear", "builtin.microscaled_expert_linear.sm120_block_scaled")` selects native MXFP8 MMA with different accumulation rounding. The composed provider supplies the CPU reference.
 

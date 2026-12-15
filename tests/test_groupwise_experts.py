@@ -219,7 +219,7 @@ def test_checkpoint_dispatch_matches_separate_gather_with_and_without_expert_lor
     from mlops.dispatch import use_implementation
     from mlops.groupwise_experts import routed_native_grouped_linear
     from mlops.kernels.microscaling.product import quantize
-    from mlops.lora.routing import layout
+    from mlops.providers.routed_rows import layout
 
     torch.manual_seed(173)
     dev = "cuda"

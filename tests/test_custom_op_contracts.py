@@ -12,10 +12,10 @@ import mlops
 from mlops.attention_residual import attention_residual, attention_residual_streams
 from mlops.lora import grouped as lora_grouped
 from mlops.lora import linear as lora_linear
-from mlops.lora import routing as lora_routing
 from mlops.lora import shared_outer as lora_shared_outer
 from mlops.preparation.packed_sequence import _prepare_op
 from mlops.projected_relative_attention import projected_relative_gqa
+from mlops.providers import routed_rows
 from mlops.providers.builtin import (
     dynamic_residual_conv,
     grouped_rms_norm,
@@ -146,11 +146,11 @@ FORWARD_OPERATORS = {
     "lora_shared_gate_up": lora_shared_outer._gate_up,
     "lora_sonicmoe_up_fwd": sonicmoe_lora._up_forward,
     "lora_sonicmoe_down_fwd": sonicmoe_lora._down_forward,
-    "lora_route": lora_routing._route,
-    "lora_router_logits": lora_routing._router_logits,
-    "lora_dispatch": lora_routing._dispatch,
-    "lora_combine": lora_routing._combine,
-    "lora_sum_rows": lora_routing.sum_rows,
+    "lora_route": routed_rows._route,
+    "lora_router_logits": routed_rows._router_logits,
+    "lora_dispatch": routed_rows._dispatch,
+    "lora_combine": routed_rows._combine,
+    "lora_sum_rows": routed_rows.sum_rows,
     "causal_conv_silu_fla_fwd": fla_hybrid._causal_forward_op,
     "causal_conv_silu_qkv_fla_fwd": fla_split_conv._forward,
     "cross_entropy_builtin_triton_fwd": cross_entropy._forward_op,
@@ -278,8 +278,8 @@ AUXILIARY_OPERATORS = {
     "lora_grouped_linear_bwd_accumulate": lora_grouped._accumulate,
     "lora_sonicmoe_up_bwd_accumulate": sonicmoe_lora_destinations.accumulate_up,
     "lora_sonicmoe_down_bwd_accumulate": sonicmoe_lora_destinations.accumulate_down,
-    "lora_assignment_layout": lora_routing.layout,
-    "routing_counts": lora_routing.routing_counts,
+    "lora_assignment_layout": routed_rows.layout,
+    "routing_counts": routed_rows.routing_counts,
     "sonicmoe_routing_metadata": sonicmoe_moe.routing_metadata,
     "prepare_packed_sequence_metadata": _prepare_op,
     "adamw": _functional_op,
@@ -697,7 +697,7 @@ def _shared_gate_up_args():
     ids = torch.tensor(
         [[2, 0], [0, 3], [3, 2], [2, 3]], device="cuda", dtype=torch.int32
     )
-    order, offsets, slots = lora_routing.layout(ids, 4)
+    order, offsets, slots = routed_rows.layout(ids, 4)
     return (
         _parameter(8, 64),
         _parameter(4, 32),
@@ -1156,8 +1156,8 @@ OPCHECK_CASES = (
         sonicmoe_moe.routing_metadata,
         _sonicmoe_metadata_args,
     ),
-    ("lora_router_logits", lora_routing._router_logits, _router_logits_args),
-    ("lora_sum_rows", lora_routing.sum_rows, _sum_rows_args),
+    ("lora_router_logits", routed_rows._router_logits, _router_logits_args),
+    ("lora_sum_rows", routed_rows.sum_rows, _sum_rows_args),
     # The operators that carry a SwiGLU limit, with one that clips.
     *(
         (f"{name}_swiglu_limit", operator, partial(make, swiglu_limit=_LIMIT))

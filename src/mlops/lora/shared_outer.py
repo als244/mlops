@@ -7,9 +7,9 @@ from ..dispatch.context import weight_gradient_dtype
 from ..dispatch.costs import flop_formula
 from ..kernels.moe_dispatch import dispatch_backward
 from ..kernels.moe_grouped_gemm import paired_mm, paired_wgrad
+from ..providers.routed_rows import combine_rows, sum_rows
 from .grouped import grouped_linear
 from .linear import _projection_add
-from .routing import combine_rows, sum_rows
 
 
 @torch.library.custom_op("mlops::lora_shared_gate_up", mutates_args=())

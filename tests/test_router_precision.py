@@ -17,7 +17,7 @@ from mlops.dispatch.context import use_implementation
 from mlops.kernels import router
 from mlops.kernels.moe_reference import native_torch_moe
 from mlops.lora.experts import expert_lora
-from mlops.lora.routing import routing_logits
+from mlops.providers.routed_rows import routing_logits
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 ROWS, WIDTH, EXPERTS = 4096, 256, 32

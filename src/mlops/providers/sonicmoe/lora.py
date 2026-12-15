@@ -59,7 +59,7 @@ from ...dispatch.costs import flop_formula
 from ...dispatch.registry import SupportResult
 from ...kernels.moe_dispatch import combine, dispatch_backward
 from ...kernels.moe_grouped_gemm import paired_mm, paired_wgrad
-from ..routed_rows import route_tokens, summarize
+from ..routed_rows import route_tokens, statistics
 from . import bf16, fp8
 from .moe import CAPABILITIES, ROW_ALIGNMENT, available, kernels, routing_metadata
 
@@ -1233,7 +1233,7 @@ def expert_lora(
         grad_dtype=grad_dtype,
         swiglu_limit=swiglu_limit,
     )
-    return output.reshape_as(hidden), *summarize(
+    return output.reshape_as(hidden), *statistics(
         logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
     )
 

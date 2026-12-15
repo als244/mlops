@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from mlops import head_loss
 from mlops.lora import LoRAConfig, apply_lora, parameter_report
 from mlops.lora.grouped import grouped_linear
-from mlops.lora.routing import combine_rows, sum_rows
+from mlops.providers.routed_rows import combine_rows, sum_rows
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])

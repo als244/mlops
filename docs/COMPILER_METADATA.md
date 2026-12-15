@@ -47,8 +47,8 @@ not measured workspace or permission to replay effects.
 | `None` | Shared output; when its index is in `reductions`, sum the per-invocation contributions. |
 
 `operator_chunking(batch_size=1)` covers normalization, SwiGLU, rotary,
-gated normalization, basic mHC and builtin LoRA routing/dispatch/grouped-linear
-operators. The batch factor describes flattened layouts, not a choice of axis.
+gated normalization, basic mHC, token routing, dispatch and grouped linear
+operators. The batch factor describes flattened layouts.
 A compiler must validate the declarations against its actual graph geometry.
 
 A nonempty `OperatorChunking.destination` names an optional dispatcher
@@ -64,7 +64,13 @@ Ordinary calls and their autograd rules are unchanged.
 
 `sonicmoe_chunking(compute_precision="bf16")` describes the base and LoRA
 expert projections, including the accumulating LoRA backward overloads.
-Both paths expose softmax routing in token order. A chunk reuses the
+Both paths use `mlops.providers.routed_rows` for softmax routing in token order.
+The operator names `mlops::lora_router_logits`, `mlops::lora_route` and
+`mlops::lora_assignment_layout` predate this shared implementation. Existing
+graphs can still resolve those names. Seeing one in a graph does not imply
+the presence of trainable adapters.
+
+A chunk reuses the
 chosen expert IDs and scores, builds its own permutation, and restores
 token order before returning output or input gradients. The base SonicMoE
 up projection still computes SwiGLU in the GEMM epilogue. Its backward

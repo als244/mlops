@@ -3,9 +3,9 @@
 from torch.nn import functional as F
 
 from ...dispatch.registry import Implementation, register_implementation
-from ...lora.routing import routing_logits
 from ...objectives._head import evaluate, validate
 from ..builtin.head_objective import _policy, _supports
+from ..routed_rows import routing_logits
 
 
 def apply(

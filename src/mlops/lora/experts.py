@@ -9,16 +9,17 @@ from ..providers.expert_weights import (
     dequantize_expert_weights,
     has_block_experts,
 )
-from ..providers.routed_rows import route_tokens, summarize
+from ..providers.routed_rows import (
+    combine_rows,
+    dispatch_rows,
+    layout,
+    route_tokens,
+    statistics,
+)
 from ..swiglu import swiglu
 from . import shared_outer
 from .block_projection import block_projection
 from .grouped import grouped_linear
-from .routing import (
-    combine_rows,
-    dispatch_rows,
-    layout,
-)
 
 
 def factor_shapes(gate_up, down, rank, layout):
@@ -274,6 +275,6 @@ def grouped_experts(
             scale,
             weights=weights,
         )
-    return output.reshape_as(hidden), *summarize(
+    return output.reshape_as(hidden), *statistics(
         logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
     )

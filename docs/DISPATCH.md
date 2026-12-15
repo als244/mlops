@@ -296,7 +296,7 @@ Query tiling and head tiling preserve that count. The projected variant also
 charges the bias projection and its requested derivatives.
 
 For a routed activation that applies the learned probability before the down
-projection, `mlops.lora.routing.sum_rows` sums the expert outputs in FP32.
+projection, `mlops.providers.routed_rows.sum_rows` sums the expert outputs in FP32.
 It costs `tokens * (top_k - 1) * width` additions and saves the two index
 maps for backward. Backward gathers each token gradient into assignment order.
 

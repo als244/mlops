@@ -7,7 +7,7 @@ from ...dispatch.costs import flop_formula
 from ...dispatch.logical_costs import expert_projection_flops
 from ...dispatch.registry import Implementation, SupportResult, register_implementation
 from ...lora.grouped import grouped_linear
-from ...lora.routing import dispatch_rows
+from ..routed_rows import dispatch_rows
 from .groupwise_experts import (
     _input_gradient,
     _native,

@@ -17,7 +17,7 @@ class _LanguageHeadOperations:
         if not self.fp32_projection and self.logit_softcap is None:
             return super().forward(hidden)
         if self.fp32_projection:
-            from .lora.routing import routing_logits
+            from .providers.routed_rows import routing_logits
 
             flat = hidden.reshape(-1, self.in_features)
             logits = routing_logits(flat, self.weight).reshape(

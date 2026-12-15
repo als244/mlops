@@ -25,7 +25,7 @@ from ..moe_common import (
     routing_statistics,
     skipped_gradient,
 )
-from ..routed_rows import route_tokens, summarize
+from ..routed_rows import route_tokens, statistics
 from . import fp8, up
 from .moe import (
     activation,
@@ -1006,7 +1006,7 @@ def apply(
         activated,
     )
     if split_routing:
-        return output, *summarize(
+        return output, *statistics(
             logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
         )
     return output, aux, counts, probability_sum

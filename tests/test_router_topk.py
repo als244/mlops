@@ -5,7 +5,7 @@ import torch
 
 from mlops.expert_parallel.quack.router import route_op
 from mlops.kernels import moe_router
-from mlops.lora.routing import routing
+from mlops.providers.routed_rows import routing
 
 
 @pytest.mark.gpu
@@ -56,3 +56,11 @@ def test_router_matches_reference_and_layouts(rows, experts, k, normalize):
 def test_frequency_counts_non_power_of_two_experts_on_cpu():
     ids = torch.tensor([[1, 5, 3], [3, 0, 1]], dtype=torch.int32)
     assert moe_router.expert_frequency(ids, 7).tolist() == [1, 2, 0, 2, 0, 1, 0]
+
+
+def test_adapter_imports_reuse_the_shared_routing_operators():
+    from mlops.lora import routing as original
+    from mlops.providers import routed_rows
+
+    for name in original.__all__:
+        assert getattr(original, name) is getattr(routed_rows, name)

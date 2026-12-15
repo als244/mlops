@@ -35,7 +35,6 @@ from ...kernels.swiglu import (
     swiglu_packed_forward,
 )
 from ...lora.grouped import grouped_linear
-from ...lora.routing import dispatch_rows, layout
 from ...moe import _production_shared_base
 from ..expert_weights import (
     bf16_compute_support,
@@ -50,7 +49,7 @@ from ..moe_common import (
     routing_statistics,
     skipped_gradient,
 )
-from ..routed_rows import route_tokens, summarize
+from ..routed_rows import dispatch_rows, layout, route_tokens, statistics
 from .moe import supports as common_support
 
 
@@ -932,7 +931,7 @@ def apply(
         None if swiglu_limit is None else float(swiglu_limit),
     )
     if split_routing:
-        return output, *summarize(
+        return output, *statistics(
             logits, ids, offsets, routing_mode=routing_mode, lengths=lengths
         )
     return output, aux, counts, probability_sum

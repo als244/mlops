@@ -26,7 +26,7 @@ _OPERATOR_MODULES = (
     "mlops.lora.block_projection",
     "mlops.lora.grouped",
     "mlops.lora.shared_outer",
-    "mlops.lora.routing",
+    "mlops.providers.routed_rows",
     "mlops.providers.sonicmoe.lora",
     "mlops.providers.sonicmoe.lora_destinations",
     "mlops.sequential_moe.experts.autograd",
