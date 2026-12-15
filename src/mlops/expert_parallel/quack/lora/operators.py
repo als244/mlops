@@ -9,6 +9,7 @@ from ..config import _configuration, config_signature
 from ..operators import _fake_state as _base_fake_state
 from ..parameters.components import COMPUTE_WEIGHT_TYPES
 from ..registry import _runtime
+from .parameters import token_outer_gradients
 
 
 def _checked(handle, spec):
@@ -35,8 +36,10 @@ def _factor_components(factors):
 
 
 def _fake_state(x, spec, shared):
-    c, _ = _config(spec)
+    c, lora = _config(spec)
     state = _base_fake_state(x, c)
+    if token_outer_gradients(c, lora):
+        state.append(x.new_empty((c.tokens_per_rank, lora.rank)))
     if shared:
         state += [x.new_empty((c.tokens_per_rank, c.shared_width)) for _ in range(3)]
     return state
@@ -173,7 +176,10 @@ def _setup(ctx, inputs, output):
     x, _, _, base, factors, _, shared, ctx.handle, ctx.spec = inputs
     ctx.nbase, ctx.nfactors, ctx.nshared = len(base), len(factors), len(shared)
     state = output[1]
-    ctx.save_for_backward(*base, *factors, *shared, *([x] if shared else []), *state)
+    ctx.save_input = bool(shared) or token_outer_gradients(*_config(ctx.spec))
+    ctx.save_for_backward(
+        *base, *factors, *shared, *([x] if ctx.save_input else []), *state
+    )
     ctx.mark_non_differentiable(*state)
     ctx.set_materialize_grads(False)
 
@@ -183,7 +189,7 @@ def _autograd(ctx, dy, _state):
     base, values = values[: ctx.nbase], values[ctx.nbase :]
     factors, values = values[: ctx.nfactors], values[ctx.nfactors :]
     shared, values = values[: ctx.nshared], values[ctx.nshared :]
-    x = values.pop(0) if shared else None
+    x = values.pop(0) if ctx.save_input else None
     if dy is None:
         return (
             None,

@@ -350,8 +350,8 @@ local layout. The expert dimension of gate/up B and down A is split
 over the EP group. Gate/up B rows use adjacent gate and up channels.
 MoonEP copies and reduces only these expert-indexed factors. Gate/up A
 and down B stay replicated with a leading dimension of one. Each rank
-accumulates their contributions in FP32 over the rows it computes,
-including any borrowed experts.
+accumulates its contributions to these factors in FP32. The training
+runtime reduces the replicas once per update.
 
 With BF16 and unclamped SwiGLU, the shared-outer gate/up GEMM adds the
 scaled adapter to its FP32 accumulator. SwiGLU reads that sum before the
@@ -367,12 +367,26 @@ B once per token avoids a separate full-width adapter update on each
 expert row. This sends more rows over NVLink when several experts for a
 token run on the same GPU, but avoids rounding weighted rows and per-GPU
 partial sums to BF16. The other layouts and precisions keep MoonEP's
-ordinary combine. Backward communication is unchanged.
+ordinary combine.
 
-Remeasure and replan existing BF16 shared-outer workloads before using
-the new allocation sequence. Different reduction schedules, kernel
-choices and optimizer rounding can still change later routing decisions
-and training trajectories across layouts.
+In backward, the two gate/up rank vectors fit the same communication
+slot when twice the adapter rank is at most the expert input width.
+The token owner sums input gradients in FP32, then applies shared A
+once per token. The SwiGLU derivative already includes the routing
+score. Each routing score receives its own gradient, including when
+several experts for that token ran on one GPU.
+
+When these vectors fit and activations travel in BF16, the token owner
+also computes both shared factor gradients. Forward retains a reference
+to the token input and saves one reduced BF16 rank vector per token for
+the down B gradient. At 32,768 tokens and rank 32 the latter uses 2 MiB.
+Keeping the input live can also affect the plan. Other cases accumulate
+the shared gradients on the GPUs that compute the expert rows.
+
+**Rebuild, remeasure and replan existing BF16 shared-outer EP workloads.**
+The saved tensors and allocation sequence changed. Different reduction
+orders for expert-specific parameters, kernel choices and optimizer
+rounding can still change later routing decisions across layouts.
 
 For standalone training call `layer.synchronize_replicated_gradients()`
 once after accumulating all microbatches and before updating weights.

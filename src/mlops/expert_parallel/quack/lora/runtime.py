@@ -7,8 +7,9 @@ from ..config import config_signature
 from ..runtime import _Runtime
 from ..shared_expert import frozen_shared_math
 from ..weights import _Bank
-from .combine import SharedDown
+from .combine import SharedProjection
 from .math import LoRAExperts
+from .parameters import token_outer_gradients
 from .storage import FactorBank
 
 
@@ -69,15 +70,27 @@ class LoRARuntime(_Runtime):
             return BlockLoRAExperts(self.chunk_cfg, self.lora, self.banks)
         return LoRAExperts(self.chunk_cfg, self.lora, self.banks)
 
-    def _combine_forward(self, streams, chunk, rows, probabilities):
-        if isinstance(rows, SharedDown):
-            return rows.combine(streams, chunk, probabilities, self.rank_sync)
-        return super()._combine_forward(streams, chunk, rows, probabilities)
+    def _combine(self, streams, chunk, value, dp=None, *, probabilities=None):
+        if isinstance(value, SharedProjection):
+            return value.combine(
+                streams, chunk, self.rank_sync, probabilities=probabilities, dp=dp
+            )
+        return super()._combine(streams, chunk, value, dp)
 
-    def _join_outputs(self, outputs):
-        if isinstance(outputs[0], SharedDown):
-            return SharedDown.project(outputs)
-        return super()._join_outputs(outputs)
+    def _join_outputs(self, outputs, saved):
+        if not isinstance(outputs[0], SharedProjection):
+            return super()._join_outputs(outputs, saved)
+        output, low = SharedProjection.project(outputs)
+        if saved is not None and token_outer_gradients(self.cfg, self.lora):
+            saved.append(low)
+        return output
+
+    def _backward_outputs(self, outputs, weights, x, dy, extra_state):
+        if extra_state is None:
+            return super()._backward_outputs(outputs, weights, x, dy, extra_state)
+        dx, dz = SharedProjection.project(outputs)
+        self.math.outer_gradients(x, dy, extra_state, dz)
+        return dx, [b.grad_result(w) for b, w in zip(self.banks, weights)]
 
     def _make_bank(self, out_features, in_features):
         return ProjectionBank(
@@ -123,11 +136,17 @@ class LoRARuntime(_Runtime):
         )
 
     def lora_backward(self, dy, base, factors, state, x, shared):
+        z = None
+        if token_outer_gradients(self.cfg, self.lora):
+            index = self.cfg.num_chunks * self.state_stride
+            z = state[index]
+            state = state[:index] + state[index + 1 :]
         result = self.backward(
             dy,
             *self._parameters(base, factors),
             state,
             x=x,
+            extra_state=z,
             shared_weights=shared or None,
         )
         dx, dp, gradients = result[:3]

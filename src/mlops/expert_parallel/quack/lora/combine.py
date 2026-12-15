@@ -16,7 +16,7 @@ def _row_offset(dst, rows: tl.constexpr, pitch: tl.constexpr, width: tl.constexp
 
 
 @triton.jit
-def _weighted_expert_rows(
+def _gather_expert_rows(
     X,
     P,
     DST,
@@ -44,13 +44,17 @@ def _weighted_expert_rows(
                 mask=(k[:, None] < K) & (col[None, :] < H),
                 other=0.0,
             ).to(tl.float32)
-            p = tl.load(P + route, mask=k < K, other=0.0).to(tl.float32)
-            acc += tl.sum(x * p[:, None], axis=0)
+            if P is None:
+                # SwiGLU backward already multiplied by the routing scores.
+                acc += tl.sum(x, axis=0)
+            else:
+                p = tl.load(P + route, mask=k < K, other=0.0).to(tl.float32)
+                acc += tl.sum(x * p[:, None], axis=0)
         tl.store(OUT + token * H + col, acc, mask=col < H)
 
 
 @triton.jit
-def _weighted_rank_rows(
+def _gather_rank_rows(
     X,
     P,
     DST,
@@ -74,44 +78,65 @@ def _weighted_rank_rows(
         x = tl.load(X + row[:, None] + col[None, :], mask=mask, other=0.0).to(
             tl.float32
         )
-        p = tl.load(P + route, mask=token < N, other=0.0).to(tl.float32)
-        acc += x * p[:, None]
+        if P is None:
+            acc += x
+        else:
+            p = tl.load(P + route, mask=token < N, other=0.0).to(tl.float32)
+            acc += x * p[:, None]
     tl.store(OUT + token[:, None] * R + col[None, :], acc, mask=mask)
 
 
+@triton.jit
+def _gather_score_gradients(
+    META, DST, OUT, N, ROWS: tl.constexpr, PITCH: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Unlike the activation, every individual route has its own scalar gradient.
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dst = tl.load(DST + route, mask=route < N, other=0)
+    offset = _row_offset(dst, ROWS, PITCH, 1)
+    value = tl.load(META + offset, mask=route < N, other=0)
+    tl.store(OUT + route, value, mask=route < N)
+
+
 @dataclass
-class SharedDown:
-    """Unweighted expert products and the one replicated output projection."""
+class SharedProjection:
+    """Expert rows for the down projection or the gate/up input gradient."""
 
     base: torch.Tensor
     low: torch.Tensor
     outer: torch.Tensor
     scale: float
 
-    def combine(self, streams, chunk, probabilities, rank_sync):
+    def combine(self, streams, chunk, rank_sync, *, probabilities=None, dp=None):
         ctx = chunk.buffer._require_ctx()
         slot = ctx["hidden_buf_local"]
-        k = probabilities.shape[1]
+        n, k = ctx["S"], ctx["K"]
         h, rank = self.base.shape[1], self.low.shape[1]
-        scores = probabilities.narrow(0, chunk.index * ctx["S"], ctx["S"])
-        n = scores.shape[0]
+        phase = "bwd" if dp is not None else "fwd"
+        scores = None if dp is not None else probabilities.narrow(0, chunk.index * n, n)
+        output_p = None
         streams.record(self)
-        with streams.range(f"fwd.{chunk.index}.combine_prepare", communication=True):
+        with streams.range(
+            f"{phase}.{chunk.index}.combine_prepare", communication=True
+        ):
             if self.base.data_ptr() != slot.data_ptr():
                 slot.copy_(self.base)
             out = self.base.new_empty((n, h))
             low = self.low.new_empty((n, rank))
-            streams.record((out, low))
+            if dp is not None:
+                ctx["weights_buf_local"].copy_(dp.view(torch.int32))
+                output_p = dp.new_empty((n, k))
+            streams.record((out, low, output_p))
             ready = streams.comm.record_event()
         streams.transfer.wait_event(ready)
-        with streams.bulk(f"fwd.{chunk.index}.combine_transfer"):
+        with streams.bulk(f"{phase}.{chunk.index}.combine_transfer"):
             # Rank boundaries in the mapping include VMM padding. The route
             # IDs instead index unpadded rows, even for compact rank vectors.
             buf, rows = ctx["hidden_buf"], ctx["NvS"]
             pitch = ctx["NvS_padded"] * ctx["H"]
             dst = chunk.plan.dst
             rank_sync(ctx)
-            _weighted_expert_rows[(n,)](
+            _gather_expert_rows[(n,)](
                 buf,
                 scores,
                 dst,
@@ -125,17 +150,28 @@ class SharedDown:
                 num_warps=8,
                 num_stages=4,
             )
+            if dp is not None:
+                # The metadata region has its own VMM pitch, in 32-bit words.
+                _gather_score_gradients[(triton.cdiv(n * k, 256),)](
+                    ctx["meta_buf"].view(-1)[ctx["WEIGHTS_OFF"] :],
+                    dst,
+                    output_p.view(torch.int32),
+                    n * k,
+                    rows,
+                    ctx["meta_chunk_padded"],
+                    256,
+                )
             # Each gather needs a publish and a release barrier. Wait for all
             # base readers before staging the narrower rows in the same slot.
             rank_sync(ctx)
             slot.view(-1)[: self.low.numel()].copy_(self.low.view(-1))
             rank_sync(ctx)
-            _weighted_rank_rows[(triton.cdiv(n, 32), triton.cdiv(rank, 128))](
+            _gather_rank_rows[(triton.cdiv(n, 32), triton.cdiv(rank, 128))](
                 buf, scores, dst, low, rows, pitch, n, rank, k, 128
             )
             rank_sync(ctx)
             released = streams.transfer.record_event()
-        return SharedDown(out, low, self.outer, self.scale), released
+        return (SharedProjection(out, low, self.outer, self.scale), output_p), released
 
     @staticmethod
     def project(chunks):
@@ -148,4 +184,4 @@ class SharedDown:
             out = torch.cat([chunk.base for chunk in chunks])
             low = torch.cat([chunk.low for chunk in chunks])
         b = first.outer if first.scale == 1 else first.outer * first.scale
-        return out.addmm_(low, b.T)
+        return out.addmm_(low, b.T), low

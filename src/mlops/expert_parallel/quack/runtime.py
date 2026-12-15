@@ -153,7 +153,7 @@ class _Runtime(ChunkResources):
             chunk.ready = streams.comm.record_event()
         return chunk
 
-    def _combine(self, streams, chunk, value, dp=None):
+    def _combine(self, streams, chunk, value, dp=None, *, probabilities=None):
         c, ctx, i = self.chunk_cfg, chunk.buffer._require_ctx(), chunk.index
         phase = "bwd" if dp is not None else "fwd"
         copied = value.data_ptr() != ctx["hidden_buf_local"].data_ptr()
@@ -191,12 +191,12 @@ class _Runtime(ChunkResources):
             released = streams.transfer.record_event()
         return (output, output_p), released
 
-    def _combine_forward(self, streams, chunk, rows, probabilities):
-        (output, _), released = self._combine(streams, chunk, rows)
-        return output, released
-
-    def _join_outputs(self, outputs):
+    def _join_outputs(self, outputs, saved):
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+    def _backward_outputs(self, outputs, weights, x, dy, extra_state):
+        gradients = [b.grad_result(w) for b, w in zip(self.banks, weights)]
+        return self._join_outputs(outputs, None), gradients
 
     def _destination(self, chunk):
         slot = chunk.buffer.hidden_nvsh_buffer_view
@@ -285,7 +285,9 @@ class _Runtime(ChunkResources):
                 streams.comm.wait_event(expert_done)
                 if following is not None:
                     self._prefetch(streams, following, "fwd")
-                combined, released = self._combine_forward(streams, chunk, rows, p)
+                (combined, _), released = self._combine(
+                    streams, chunk, rows, probabilities=p
+                )
                 outputs.append(combined)
                 if i + m < n:
                     streams.comm.wait_event(released)
@@ -301,12 +303,14 @@ class _Runtime(ChunkResources):
                 rows = combined = preact = None
             streams.finish((outputs, state))
             with streams.range("fwd.output_join"):
-                output = self._join_outputs(outputs)
+                output = self._join_outputs(outputs, state if _return_state else None)
                 if shared_output is not None:
                     output = output + shared_output
                 return output, state + shared_state
 
-    def backward(self, dy, w1, w2, state, *, x=None, shared_weights=None):
+    def backward(
+        self, dy, w1, w2, state, *, x=None, shared_weights=None, extra_state=None
+    ):
         with self.execution():
             n, m = self.cfg.num_chunks, len(self.buffers)
             stride = self.state_stride
@@ -430,13 +434,10 @@ class _Runtime(ChunkResources):
                 dxp = dp = combined = None
             streams.finish(outputs)
             with streams.range("bwd.output_join"):
-                gradients = [b.grad_result(w) for b, w in zip(self.banks, (w1, w2))]
-                streams.record(gradients)
-                dx = (
-                    outputs[0][0]
-                    if len(outputs) == 1
-                    else torch.cat([v[0] for v in outputs])
+                dx, gradients = self._backward_outputs(
+                    [v[0] for v in outputs], (w1, w2), x, dy, extra_state
                 )
+                streams.record(gradients)
                 dp = (
                     outputs[0][1]
                     if len(outputs) == 1

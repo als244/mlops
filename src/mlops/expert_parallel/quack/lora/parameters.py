@@ -5,6 +5,16 @@ import torch
 from ..parameters.initialization import compute_parameter
 
 
+def token_outer_gradients(config, lora):
+    """Both low-rank vectors must fit the mapped row and use BF16 inputs."""
+    return (
+        lora.routed_experts == "shared_outer"
+        and config.compute_precision == "bf16"
+        and config.activation_transport == "bf16"
+        and 2 * lora.rank <= config.feature_dim
+    )
+
+
 @torch.no_grad()
 def initialize(a, b, lora):
     initial = torch.empty(

@@ -1,8 +1,9 @@
 """Quack EP with shared outer factors or a completely frozen routed bank.
 
-Only the inner factors have home and replica slots. A row is assigned to one
-compute rank by MoonEP, so each rank contributes its own dense outer products.
-The owner of replicated parameters sums these exactly once across ranks.
+Only the inner factors have home and replica slots. Shared gradients come
+from token owners when the compact vectors fit and transport is BF16, or
+from the ranks that compute the expert rows otherwise. The owner of each
+replicated parameter sums the contributions exactly once across ranks.
 """
 
 import torch
@@ -14,8 +15,9 @@ from mlops.kernels.quack_moe.rows import bf16_rows, down_derivative, scaled_rows
 from mlops.kernels.quack_moe.swiglu_rows import swiglu_rows
 from mlops.providers.sonicmoe import block_fp8
 
-from .combine import SharedDown
+from .combine import SharedProjection
 from .math import LORA_GEMM, LoRAExperts
+from .parameters import token_outer_gradients
 
 
 class SharedOuterExperts(LoRAExperts):
@@ -104,7 +106,7 @@ class SharedOuterExperts(LoRAExperts):
                 activation, weight, cu, out=out, config=self.policy.down
             )
             low = self._low(activation, a, cu)
-            return SharedDown(base, low, b[0], self.lora.scale)
+            return SharedProjection(base, low, b[0], self.lora.scale)
         if self.block:
             base = block_fp8.project_down(
                 activation, self._block_weight(weight), cu, group_size=self.group_size
@@ -156,10 +158,23 @@ class SharedOuterExperts(LoRAExperts):
         if self.adapt:
             a, b = self.banks[0].factors.compute_weights
             dz = self._gate_dz(dpreact, b, cu)
+            if self.cfg.compute_precision == "bf16" and dz.shape[1] <= out.shape[1]:
+                # Sum the two rank vectors per token before applying A. The
+                # per-route gradients already include their routing score.
+                return SharedProjection(base, dz, a[0].T, 1.0)
             torch.addmm(base, dz, a[0], out=out)
         elif base is not out:
             out.copy_(base)
         return out
+
+    def outer_gradients(self, x, dy, z, dz):
+        # Match the local path. The replicated factors differentiate through
+        # one vector per token, independent of how the experts were placed.
+        a, b = (bank.factors.outer_grad[0] for bank in self.banks)
+        torch.mm(dz.T, x, out_dtype=torch.float32, out=a)
+        torch.mm(dy.T, z, out_dtype=torch.float32, out=b)
+        if self.lora.scale != 1:
+            b.mul_(self.lora.scale)
 
     def weight_gradient(self, x, dy, cu, bank, *, accumulate_home=False, offsets=None):
         if not self.adapt:
@@ -174,16 +189,19 @@ class SharedOuterExperts(LoRAExperts):
             z = x @ a[0].T
             if self.lora.scale != 1:
                 z = z * self.lora.scale
-            left, right = self._gate_dz(dy, b, cu).T, x
         else:
             dz = dy @ b[0]
-            left, right = dy.T, self._low(x, a, cu)
-        product = torch.mm(left, right, out_dtype=torch.float32)
-        alpha = 1.0 if up else self.lora.scale
-        if accumulate_home:
-            f.outer_grad[0].add_(product, alpha=alpha)
-        else:
-            f.outer_grad[0].copy_(product if alpha == 1 else product.mul_(alpha))
+        if not token_outer_gradients(self.cfg, self.lora):
+            if up:
+                left, right = self._gate_dz(dy, b, cu).T, x
+            else:
+                left, right = dy.T, self._low(x, a, cu)
+            product = torch.mm(left, right, out_dtype=torch.float32)
+            alpha = 1.0 if up else self.lora.scale
+            if accumulate_home:
+                f.outer_grad[0].add_(product, alpha=alpha)
+            else:
+                f.outer_grad[0].copy_(product if alpha == 1 else product.mul_(alpha))
         q = self.cfg.local_experts
         for index, bounds in enumerate((cu[: q + 1], cu[q:])):
             if bounds.data_ptr() % 16:
