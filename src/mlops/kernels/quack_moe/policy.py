@@ -14,7 +14,7 @@ FP8_SM90_CONFIG = GemmConfig(
     tile_n=96,
     pingpong=True,
     cluster_m=2,
-    is_dynamic_persistent=False,
+    is_dynamic_persistent=True,
     device_capacity=9,
 )
 BF16_SM90_CONFIG = GemmConfig(
@@ -22,7 +22,7 @@ BF16_SM90_CONFIG = GemmConfig(
     tile_n=192,
     pingpong=True,
     cluster_m=2,
-    is_dynamic_persistent=False,
+    is_dynamic_persistent=True,
     device_capacity=9,
 )
 BF16_WEIGHT_GRAD_SM90_CONFIG = GemmConfig(
@@ -31,7 +31,7 @@ BF16_WEIGHT_GRAD_SM90_CONFIG = GemmConfig(
     pingpong=False,
     cluster_m=1,
     cluster_n=2,
-    is_dynamic_persistent=False,
+    is_dynamic_persistent=True,
     device_capacity=9,
 )
 
@@ -44,7 +44,7 @@ def _tile(m, n, *, pingpong, cluster=(2, 1), swap_ab=False):
         "cluster_m": cluster[0],
         "cluster_n": cluster[1],
         "swap_ab": swap_ab,
-        "is_dynamic_persistent": False,
+        "is_dynamic_persistent": True,
         "device_capacity": 9,
     }
 

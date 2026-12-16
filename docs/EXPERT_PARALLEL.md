@@ -227,6 +227,11 @@ hidden widths must be multiples of 128; top-k is at most 32.
 | Quack `gemm_tuned` | `False` | Opt into autotuning instead of the fixed shape-dependent GEMM policy |
 | TE `gemm_sm_margin` | `32` | SM headroom requested from Transformer Engine GEMMs |
 
+Quack uses [dynamic tile scheduling](sonicmoe-autotuning.md#tile-assignment)
+for both fixed and autotuned expert GEMMs, including LoRA. The
+`gemm_tuned` setting controls tile selection. It leaves dynamic scheduling
+enabled and does not change MoonEP's `num_comm_sms`.
+
 Quack's fixed GEMM choices live in
 [the expert policy](../src/mlops/kernels/quack_moe/policy.py).
 The BF16 fallback uses a 256x128 cooperative, 1x2-cluster weight-gradient tile

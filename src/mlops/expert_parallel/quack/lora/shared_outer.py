@@ -77,6 +77,7 @@ class SharedOuterExperts(LoRAExperts):
                 # multiple candidates, so give those a separate output.
                 preact_out=None if self.cfg.gemm_tuned else delta,
                 activation="swiglu",
+                dynamic_scheduler=True,
                 cu_seqlens_m=cu,
                 store_preact=True,
                 tuned=self.cfg.gemm_tuned,
@@ -217,6 +218,7 @@ class SharedOuterExperts(LoRAExperts):
                     da,
                     alpha=float(self.lora.scale),
                     config=LORA_GEMM,
+                    dynamic_scheduler=True,
                     cu_seqlens_k=bounds,
                     add_to_output=add,
                 )

@@ -1324,7 +1324,7 @@ def compile_gemm(
         mD,
         mC,
         gemm_cls.EpilogueArguments(**fields),
-        make_fake_scheduler_args(False, False, l),
+        make_fake_scheduler_args(True, False, l),
         make_fake_varlen_args(True, False, False, None) if varlen else None,
         make_fake_stream(),
         None,
@@ -1404,13 +1404,16 @@ def _launch(
     }
     # The launch runs on the current stream (TVM-FFI's environment stream), so
     # the call passes every compiled argument but the stream.
+    # This SM90 launcher bypasses the Quack frontend. A non-null counter
+    # selects its dynamic scheduler. Keep it live through the FFI launch.
+    counter = torch.zeros(1, dtype=torch.int32, device=a.device)
     compiled(
         a,
         weight,
         out,
         c,
         gemm_cls.EpilogueArguments(**fields),
-        make_scheduler_args(get_max_active_clusters(cluster_m), 8, None),
+        make_scheduler_args(get_max_active_clusters(cluster_m), 8, counter),
         make_varlen_args(offsets, None, None) if varlen else None,
         None,  # mSFA
         weight_scale,  # mSFB

@@ -21,13 +21,19 @@ class ChunkExperts(QuackExperts):
             if add:
                 if config is None:
                     gemm_add_inplace(
-                        dy.T, x, out, cu_seqlens_k=group_offsets, tuned=self.tuned
+                        dy.T,
+                        x,
+                        out,
+                        dynamic_scheduler=True,
+                        cu_seqlens_k=group_offsets,
+                        tuned=self.tuned,
                     )
                 else:
                     gemm_tuned.fn(
                         dy.T,
                         x,
                         out,
+                        dynamic_scheduler=True,
                         cu_seqlens_k=group_offsets,
                         config=config,
                         add_to_output=True,

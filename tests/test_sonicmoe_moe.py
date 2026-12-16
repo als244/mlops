@@ -291,7 +291,7 @@ def test_concentrated_routes_leave_empty_expert_gradients_zero(
 
 @pytest.mark.gpu
 @hopper
-def test_row_scheduling_preserves_weight_gradient_policy(monkeypatch):
+def test_dynamic_scheduling_for_forward_and_both_gradients(monkeypatch):
     from quack import gemm_interface
 
     calls = []
@@ -309,13 +309,12 @@ def test_row_scheduling_preserves_weight_gradient_policy(monkeypatch):
     for name in ("gemm", "gemm_act", "gemm_dact"):
         record(name)
     _run(COMPOSED, 52, "softmax_then_topk", grad_dtype=torch.float32)
-    hopper_rows = torch.cuda.get_device_capability()[0] == 9
     assert sorted(calls) == sorted(
         [
-            ("gemm_act", False, hopper_rows),
-            ("gemm", False, hopper_rows),
-            ("gemm_dact", False, hopper_rows),
-            ("gemm", False, hopper_rows),
+            ("gemm_act", False, True),
+            ("gemm", False, True),
+            ("gemm_dact", False, True),
+            ("gemm", False, True),
             ("gemm", True, True),
             ("gemm", True, True),
         ]

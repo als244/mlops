@@ -20,7 +20,7 @@ LORA_GEMM = GemmConfig(
     tile_n=64,
     pingpong=False,
     cluster_m=1,
-    is_dynamic_persistent=False,
+    is_dynamic_persistent=True,
     device_capacity=9,
 )
 
@@ -64,6 +64,7 @@ class LoRAExperts:
                 out={"D": out},
                 xs=sx,
                 ws=scales,
+                dynamic_scheduler=True,
                 cu_seqlens_m=cu,
                 config=config,
                 tuned=self.cfg.gemm_tuned,
@@ -82,6 +83,7 @@ class LoRAExperts:
             C=add,
             alpha=float(scale),
             config=LORA_GEMM,
+            dynamic_scheduler=True,
             cu_seqlens_m=cu,
         )
         self.pw.mask_tail(out, cu[-1:])
@@ -101,6 +103,7 @@ class LoRAExperts:
                 alpha=float(self.lora.scale),
                 limit=float(self.cfg.swiglu_limit),
                 out_dtype=base.dtype,
+                dynamic_scheduler=True,
                 cu_seqlens_m=cu,
                 config=LORA_GEMM,
                 tuned=False,
@@ -113,6 +116,7 @@ class LoRAExperts:
                 C=base,
                 alpha=float(self.lora.scale),
                 activation="swiglu",
+                dynamic_scheduler=True,
                 cu_seqlens_m=cu,
                 config=LORA_GEMM,
                 tuned=False,
@@ -163,6 +167,7 @@ class LoRAExperts:
                     out,
                     alpha=float(alpha),
                     config=LORA_GEMM,
+                    dynamic_scheduler=True,
                     cu_seqlens_k=bounds,
                     add_to_output=accumulate_home and index == 0,
                 )

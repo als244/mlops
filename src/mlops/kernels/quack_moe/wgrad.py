@@ -57,6 +57,7 @@ def expert_weight_gradient(
     scaled_fp8(
         qdy,
         qx.T,
+        dynamic_scheduler=True,
         out={"D": out},
         xs=sdy,
         ws=sx,

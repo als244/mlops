@@ -19,8 +19,8 @@ def weighted_output(acc, score):
 def _gemm(a, b, *, out, config, tuned, **kwargs):
     # Quack's ordinary wrapper has no explicit config argument.
     if config is None:
-        return gemm(a, b, out=out, tuned=tuned, **kwargs)
-    gemm_tuned.fn(a, b, out, config=config, **kwargs)
+        return gemm(a, b, dynamic_scheduler=True, out=out, tuned=tuned, **kwargs)
+    gemm_tuned.fn(a, b, out, dynamic_scheduler=True, config=config, **kwargs)
     return out
 
 
@@ -35,6 +35,7 @@ class QuackExperts:
             x,
             weight.transpose(-1, -2),
             activation="swiglu",
+            dynamic_scheduler=True,
             cu_seqlens_m=cu,
             store_preact=True,
             tuned=self.tuned,
@@ -50,7 +51,7 @@ class QuackExperts:
             config=self.policy.down,
             cu_seqlens_m=cu,
             tuned=self.tuned,
-            dynamic_scheduler=False,
+            dynamic_scheduler=True,
         )
         return out
 
@@ -67,7 +68,7 @@ class QuackExperts:
             config=self.policy.down_backward,
             cu_seqlens_m=cu,
             tuned=self.tuned,
-            dynamic_scheduler=False,
+            dynamic_scheduler=True,
         )
 
     def input_gradient(self, dpreact, weight, cu, out):

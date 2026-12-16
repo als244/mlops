@@ -167,15 +167,6 @@ def _routing_metadata_flops(route_ids, experts, out_val=None):
     return 0
 
 
-def _dynamic_rows(x: torch.Tensor) -> bool:
-    """Let active Hopper clusters claim more rows when other clusters start late.
-
-    Quack owns the per-launch tile counter and includes this flag in the
-    tuning key. Leave the hardware grid and weight-gradient policy alone.
-    """
-    return torch.cuda.get_device_capability(x.device)[0] == 9
-
-
 def up_projection(
     h2_flat, w13_experts, offsets, gather, compute_precision="native", limit=None
 ):
@@ -203,7 +194,7 @@ def up_projection(
             A_idx=gather,
             concat_layout=("B",),
             limit=float(limit),
-            dynamic_scheduler=_dynamic_rows(h2_flat),
+            dynamic_scheduler=True,
         )
         return h, a
     gemm_act(
@@ -216,7 +207,7 @@ def up_projection(
         postact_out=a,
         store_preact=True,
         concat_layout=("B",),
-        dynamic_scheduler=_dynamic_rows(h2_flat),
+        dynamic_scheduler=True,
     )
     return h, a
 
@@ -269,7 +260,7 @@ def down_projection(
             w2_experts.transpose(1, 2),
             out=y,
             cu_seqlens_m=offsets,
-            dynamic_scheduler=_dynamic_rows(a),
+            dynamic_scheduler=True,
         )
     combined = torch.empty_like(residual_flat)
     reduce_expert_rows(
@@ -339,7 +330,7 @@ def down_backward(
             limit=float(limit),
             cu_seqlens_m=offsets,
             A_idx=gather,
-            dynamic_scheduler=_dynamic_rows(h),
+            dynamic_scheduler=True,
         )
         ds = torch.empty_like(scores)
         ds[slots] = result["dscore"].to(ds.dtype)
@@ -362,7 +353,7 @@ def down_backward(
             colvec_reduce=True,
             cu_seqlens_m=offsets,
             A_idx=gather,
-            dynamic_scheduler=_dynamic_rows(h),
+            dynamic_scheduler=True,
         )
         ds[scatter] = dscore
     dw2 = None
@@ -405,20 +396,11 @@ def up_backward(
     from ...kernels.quack_moe.reduce import reduce_expert_rows
 
     kernels()
-    width = h2_flat.shape[1]
     dh = dh.contiguous()  # an autograd cotangent need not be; the GEMM needs it so
     if compute_precision in fp8.PRECISIONS:
         dx_expanded = fp8.input_gradient_rows(dh, w13_experts, offsets, gate_up=True)
     else:
-        dx_expanded = torch.empty(dh.shape[0], width, dtype=dh.dtype, device=dh.device)
-        gemm(
-            dh,
-            w13_experts,
-            out=dx_expanded,
-            cu_seqlens_m=offsets,
-            concat_layout=("B",),
-            dynamic_scheduler=_dynamic_rows(dh),
-        )
+        dx_expanded = bf16.expanded_input_gradient(dh, w13_experts, offsets)
     dw13 = None
     if need_weight:
         dw13 = torch.empty(

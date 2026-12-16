@@ -140,7 +140,14 @@ def _low(x, factor, offsets, gather=None):
 
     rows = x.shape[0] if gather is None else gather.shape[0]
     out = torch.empty(rows, factor.shape[1], dtype=x.dtype, device=x.device)
-    gemm(x, factor.transpose(1, 2), out=out, cu_seqlens_m=offsets, A_idx=gather)
+    gemm(
+        x,
+        factor.transpose(1, 2),
+        out=out,
+        dynamic_scheduler=True,
+        cu_seqlens_m=offsets,
+        A_idx=gather,
+    )
     return out
 
 
@@ -151,7 +158,14 @@ def _through(rows, factor, offsets, gather=None):
 
     count = rows.shape[0] if gather is None else gather.shape[0]
     out = torch.empty(count, factor.shape[2], dtype=rows.dtype, device=rows.device)
-    gemm(rows, factor, out=out, cu_seqlens_m=offsets, A_idx=gather)
+    gemm(
+        rows,
+        factor,
+        out=out,
+        dynamic_scheduler=True,
+        cu_seqlens_m=offsets,
+        A_idx=gather,
+    )
     return out
 
 
@@ -160,7 +174,9 @@ def _accumulate_through(rows, factor, out, offsets):
     row gradient without a separate add."""
     from quack.gemm_interface import gemm_add_inplace
 
-    gemm_add_inplace(rows, factor, out=out, cu_seqlens_m=offsets)
+    gemm_add_inplace(
+        rows, factor, out=out, dynamic_scheduler=True, cu_seqlens_m=offsets
+    )
 
 
 def _per_expert_product(left, right, out, offsets, gather=None, concat=None):
@@ -176,7 +192,7 @@ def _per_expert_product(left, right, out, offsets, gather=None, concat=None):
         cu_seqlens_k=offsets,
         A_idx=gather,
         batch_idx_permute=None,
-        dynamic_scheduler=False,
+        dynamic_scheduler=True,
         **options,
     )
     return out
@@ -283,6 +299,7 @@ def _up_forward(
             gate_up.transpose(1, 2),
             c,
             out={"D": h, "postact": a},
+            dynamic_scheduler=True,
             cu_seqlens_m=offsets,
             A_idx=gather,
             concat_layout=("B",),
@@ -294,6 +311,7 @@ def _up_forward(
         gate_up.transpose(1, 2),
         C=c,
         activation="swiglu",
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
         A_idx=gather,
         preact_out=h,
@@ -407,9 +425,9 @@ def _up_backward_impl(
 ):
     from ...kernels.quack_moe.reduce import reduce_expert_rows
 
-    functional = kernels()
+    kernels()
     dh = grad_h.contiguous()
-    rows, width = dh.shape[0], x.shape[1]
+    rows = dh.shape[0]
     shared = a_shape[1] == 2 * b_shape[2]
     padded = shared and _use_padded_quack(x, rows, b_shape)
     dz = None
@@ -431,16 +449,7 @@ def _up_backward_impl(
                 dh, _weight(weight_components, gate_up), offsets, gate_up=True
             )
         else:
-            expanded = torch.empty(rows, width, dtype=dh.dtype, device=dh.device)
-            functional.backward._up_projection_backward_act(
-                w1=gate_up.permute(1, 2, 0),
-                dx_expanded=expanded,
-                dh=dh,
-                db1=None,
-                expert_frequency_offset=offsets,
-                is_glu_activation=True,
-                concat_layout=True,
-            )
+            expanded = bf16.expanded_input_gradient(dh, gate_up, offsets)
         if a13 is not None and not shared:
             _accumulate_through(dz, a13, expanded, offsets)
         dx = torch.empty_like(x)
@@ -663,7 +672,14 @@ def _down_forward(
             )
         else:
             y = torch.empty(a.shape[0], down.shape[1], dtype=a.dtype, device=a.device)
-            gemm_add(a, down.transpose(1, 2), c, out=y, cu_seqlens_m=offsets)
+            gemm_add(
+                a,
+                down.transpose(1, 2),
+                c,
+                out=y,
+                dynamic_scheduler=True,
+                cu_seqlens_m=offsets,
+            )
     combined = torch.empty_like(residual)
     reduce_expert_rows(y, reverse, combined, top_k, scores=scores)
     if shared:
@@ -790,7 +806,14 @@ def _down_backward_impl(
         )
     else:
         r = torch.empty(rows, width, dtype=grad_flat.dtype, device=grad_flat.device)
-        gemm(grad_flat, down, out=r, cu_seqlens_m=offsets, A_idx=gather)
+        gemm(
+            grad_flat,
+            down,
+            out=r,
+            dynamic_scheduler=True,
+            cu_seqlens_m=offsets,
+            A_idx=gather,
+        )
     shared = b_shape[0] != a_shape[0]
     dz = (
         (grad_flat @ b2[0]).index_select(0, gather)

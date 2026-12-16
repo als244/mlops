@@ -273,6 +273,7 @@ def up_projection(h2_flat, w13: Weight, offsets, gather, limit=None):
         xs=scales,
         ws=w13.scale,
         out_dtype=h2_flat.dtype,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
         **options,
     )
@@ -288,6 +289,7 @@ def _project_down(rows, scales, w2: Weight, offsets, dtype):
         out={"D": y},
         xs=scales,
         ws=w2.scale,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
     )
     return y
@@ -341,6 +343,7 @@ def down_backward_activations(
         xs=scales,
         ws=w2.transposed_scale,
         score=score_rows,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
         out_dtype=h.dtype,
         **options,
@@ -373,6 +376,7 @@ def input_gradient_rows(cotangent, weight: Weight, offsets, gather=None, gate_up
         out={"D": out},
         xs=scales,
         ws=weight.transposed_scale,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
     )
     return out
@@ -424,6 +428,7 @@ def lora_down_projection(a, w2: Weight, c, offsets):
         out={"D": y},
         xs=scales,
         ws=w2.scale,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
     )
     return y
@@ -452,6 +457,7 @@ def lora_up_projection(x, w13: Weight, c, offsets, gather=None, limit=None):
         xs=scales,
         ws=w13.scale,
         out_dtype=x.dtype,
+        dynamic_scheduler=True,
         cu_seqlens_m=offsets,
         **options,
     )

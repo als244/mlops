@@ -51,6 +51,7 @@ class ChunkFP8Experts(QuackFP8Experts):
                 scaled_fp8(
                     qdy,
                     qx.T,
+                    dynamic_scheduler=True,
                     out={"D": destination},
                     xs=sdy,
                     ws=sx,

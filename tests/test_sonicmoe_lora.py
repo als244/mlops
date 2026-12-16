@@ -211,6 +211,34 @@ def test_the_limit_changes_the_result(implementation):
 
 @pytest.mark.gpu
 @hopper
+@pytest.mark.parametrize("shared_outer", [False, True])
+def test_lora_requests_dynamic_scheduling_for_base_and_factors(
+    monkeypatch, shared_outer
+):
+    from quack import gemm_interface
+
+    calls = set()
+
+    def instrument(name):
+        original = getattr(gemm_interface, name)
+
+        def run(*args, **kwargs):
+            assert kwargs["dynamic_scheduler"] is True
+            calls.add((name, kwargs.get("cu_seqlens_k") is not None))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(gemm_interface, name, run)
+
+    for name in ("gemm", "gemm_act", "gemm_add", "gemm_add_inplace"):
+        instrument(name)
+    _run("sonicmoe", 5, "softmax_then_topk", train_base=True, shared_outer=shared_outer)
+    assert {("gemm", False), ("gemm", True), ("gemm_act", False)} <= calls
+    if not shared_outer:
+        assert {("gemm_add", False), ("gemm_add_inplace", False)} <= calls
+
+
+@pytest.mark.gpu
+@hopper
 def test_a_frozen_base_gets_no_weight_gradient_kernel(monkeypatch):
     from quack import gemm_interface
 

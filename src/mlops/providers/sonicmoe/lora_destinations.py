@@ -153,7 +153,7 @@ class _Destinations:
             cu_seqlens_k=offsets,
             A_idx=gather,
             batch_idx_permute=None,
-            dynamic_scheduler=False,
+            dynamic_scheduler=True,
             add_to_output=False,
             concat_layout=layout,
         )

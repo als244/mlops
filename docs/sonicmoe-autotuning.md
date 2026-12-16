@@ -5,27 +5,35 @@ list. Ordinary MLOps SonicMoE calls and an engine's lowering or profiling of
 them receive the same defaults. Other architectures retain their candidate
 lists.
 
-For local BF16 routed MoE on Hopper, the provider passes
-`dynamic_scheduler=True` to Quack for gate/up, down, the fused activation
-and score backward, and the expanded input gradient. Clusters can claim
-another tile as soon as they finish their previous one. This helps when
-concurrent work delays some clusters. The launch still uses Quack's
-ordinary grid limit. The provider leaves NCCL and expert-parallel
-scheduling unchanged. Both weight gradients already use dynamic scheduling.
+## Tile assignment
 
-The per-call flag is part of Quack's tuning key. A stored tile configuration
-can still show `is_dynamic_persistent=False` because Quack enables dynamic
-scheduling if either the call or the configuration requests it. On Hopper
-each dynamic call initializes its own one-element int32 tile counter.
-Rebuild and remeasure programs that used the previous schedule before
-executing them with this provider.
+MLOps requests dynamic tile assignment on every Quack expert GEMM. This
+includes the local SonicMoE and expert-parallel providers, BF16 and FP8,
+base and LoRA projections, activation and weight gradients, and accumulated
+outputs. It applies with either fixed tiles or autotuning. Kernels outside
+Quack, including the paired LoRA products, retain their own scheduling.
 
-Besides M=128, N=96 ping-pong candidates (both cluster shapes, with and
-without `swap_ab` where the epilogue allows it), nine exact configurations are
-added below; these rows are not expanded across swaps or cluster shapes.
-`swap_ab=False`, `tile_k=None`, static persistence, and ordinary TMA (no
-gather) apply to each. Cooperative candidates are omitted when the caller
-disables cooperative tuning.
+On Hopper each launch initializes a private int32 tile counter. Active
+clusters can take more work when concurrent kernels delay other clusters.
+The block-scaled FP8 launcher supplies the counter directly to Quack's
+scheduler. The other launchers pass `dynamic_scheduler=True`. On supported
+Blackwell paths Quack uses hardware cluster launch control. This policy
+preserves the ordinary grid limit and the existing NCCL and MoonEP settings.
+
+The call flag is part of Quack's tuning key. Quack enables dynamic scheduling
+when either that flag or the tile configuration requests it. A candidate
+stored with `is_dynamic_persistent=False` still runs dynamically. Keeping
+the original candidate descriptors lets Quack's shape checks admit the
+Hopper gather tiles. Rebuild and remeasure programs prepared with the old
+policy because the temporary allocations can change.
+
+## Hopper tile candidates
+
+In addition to M=128, N=96 ping-pong candidates (both cluster shapes, with
+and without `swap_ab` where the epilogue allows it), MLOps adds the nine
+exact configurations below. Each uses `swap_ab=False`, `tile_k=None` and
+ordinary TMA. Cooperative candidates are omitted when the caller disables
+cooperative tuning.
 
 | M | N | Schedule | Cluster M × N |
 |---:|---:|---|---|

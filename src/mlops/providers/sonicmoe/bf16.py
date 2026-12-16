@@ -47,3 +47,19 @@ def padded(value, padding):
     if isinstance(value, BF16ComputeWeight):
         return _Transform.apply(value, 1.0, tuple(padding))
     return functional.pad(value, padding)
+
+
+def expanded_input_gradient(dh, gate_up, offsets):
+    """Project interleaved gate/up gradients back to one row per routed token."""
+    from quack.gemm_interface import gemm
+
+    expanded = dh.new_empty((dh.shape[0], gate_up.shape[-1]))
+    gemm(
+        dh,
+        gate_up,
+        out=expanded,
+        cu_seqlens_m=offsets,
+        concat_layout=("B",),
+        dynamic_scheduler=True,
+    )
+    return expanded
