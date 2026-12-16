@@ -1829,6 +1829,13 @@ without replaying the expert down projection. Routed expert activation remains
 part of the selected MoE implementation; it does not consult the standalone
 `swiglu` operation.
 
+With BF16 softmax routing, the composed providers expose the router and
+expert paths separately. Each contributes a BF16 gradient to the input.
+Autograd adds the two rounded contributions. The opaque provider adds the
+expert gradient in the router GEMM epilogue before the final BF16 cast.
+These two rounding orders can give different input gradients even when
+the forward outputs and parameter gradients agree.
+
 The manual explicit forward/backward API resolves to the opaque
 whole-operation implementation. Composition is a semantic compiler boundary,
 not a second public residual ABI. Select the opaque semantic control explicitly

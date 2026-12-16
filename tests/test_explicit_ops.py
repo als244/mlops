@@ -472,7 +472,9 @@ def test_explicit_moe_matches_registered_multi_root_autograd_vjp():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_trace_visible_moe_composition_matches_opaque_builtin():
+def test_trace_visible_moe_composition_matches_opaque_builtin(monkeypatch):
+    from mlops.providers import moe_common
+
     torch.manual_seed(17)
     base = (
         torch.randn(8, 32, device="cuda", dtype=torch.bfloat16),
@@ -516,7 +518,21 @@ def test_trace_visible_moe_composition_matches_opaque_builtin():
         )
         return (output, aux, counts, probability_sum), gradients
 
-    opaque_outputs, opaque_gradients = run("builtin.moe.grouped_gemm")
+    # Capture the two terms before the opaque kernel accumulates the router
+    # gradient in the GEMM epilogue. The trace-visible graph has two separate
+    # BF16 edges into the activation, so autograd adds a rounded product.
+    terms = []
+    accumulate = moe_common.add_router_input_gradient_
+
+    def observe(expert_dx, grad_logits, weight):
+        terms.append(
+            (expert_dx.clone(), grad_logits.to(expert_dx), weight.to(expert_dx))
+        )
+        return accumulate(expert_dx, grad_logits, weight)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(moe_common, "add_router_input_gradient_", observe)
+        opaque_outputs, opaque_gradients = run("builtin.moe.grouped_gemm")
     composed_outputs, composed_gradients = run(
         "builtin.moe.grouped_gemm_composed"
     )
@@ -524,8 +540,11 @@ def test_trace_visible_moe_composition_matches_opaque_builtin():
         composed_outputs, opaque_outputs, strict=True
     ):
         assert torch.equal(actual, expected)
+    ((expert_dx, grad_logits, weight),) = terms
+    assert torch.equal(opaque_gradients[0], torch.addmm(expert_dx, grad_logits, weight))
+    assert torch.equal(composed_gradients[0], expert_dx + grad_logits @ weight)
     for actual, expected in zip(
-        composed_gradients, opaque_gradients, strict=True
+        composed_gradients[1:], opaque_gradients[1:], strict=True
     ):
         assert torch.equal(actual, expected)
 

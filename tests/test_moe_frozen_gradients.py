@@ -13,6 +13,7 @@ import torch
 
 import mlops
 from mlops.dispatch.context import use_implementation
+from mlops.lora import grouped
 from mlops.providers import moe_common
 from mlops.providers.builtin import moe_composed as builtin_composed
 from mlops.providers.sonicmoe import moe as sonicmoe_moe
@@ -95,6 +96,7 @@ def test_frozen_parameters_skip_their_gradients(implementation, frozen, monkeypa
 
         monkeypatch.setattr(moe_common, "grouped_mm_wgrad", counting)
         monkeypatch.setattr(builtin_composed, "grouped_mm_wgrad", counting)
+        monkeypatch.setattr(grouped, "grouped_mm_wgrad", counting)
     router, experts = frozen != "router" and frozen != "both", frozen == "router"
     h2, residual, router_weight, w13, w2 = _step(
         implementation, 5, router=router, experts=experts
