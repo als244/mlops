@@ -167,6 +167,15 @@ def _routing_metadata_flops(route_ids, experts, out_val=None):
     return 0
 
 
+def _dynamic_rows(x: torch.Tensor) -> bool:
+    """Let active Hopper clusters claim more rows when other clusters start late.
+
+    Quack owns the per-launch tile counter and includes this flag in the
+    tuning key. Leave the hardware grid and weight-gradient policy alone.
+    """
+    return torch.cuda.get_device_capability(x.device)[0] == 9
+
+
 def up_projection(
     h2_flat, w13_experts, offsets, gather, compute_precision="native", limit=None
 ):
@@ -194,6 +203,7 @@ def up_projection(
             A_idx=gather,
             concat_layout=("B",),
             limit=float(limit),
+            dynamic_scheduler=_dynamic_rows(h2_flat),
         )
         return h, a
     gemm_act(
@@ -206,6 +216,7 @@ def up_projection(
         postact_out=a,
         store_preact=True,
         concat_layout=("B",),
+        dynamic_scheduler=_dynamic_rows(h2_flat),
     )
     return h, a
 
@@ -253,7 +264,13 @@ def down_projection(
         )
     else:
         y = torch.empty(a.shape[0], width, dtype=a.dtype, device=a.device)
-        gemm(a, w2_experts.transpose(1, 2), out=y, cu_seqlens_m=offsets)
+        gemm(
+            a,
+            w2_experts.transpose(1, 2),
+            out=y,
+            cu_seqlens_m=offsets,
+            dynamic_scheduler=_dynamic_rows(a),
+        )
     combined = torch.empty_like(residual_flat)
     reduce_expert_rows(
         y,
@@ -287,9 +304,9 @@ def down_backward(
     route-scaled activation ``a'``; a varlen GEMM over the gathered tokens then
     gives ``dw2 = grad_output.T @ a'`` per expert, at ``grad_dtype``.
     """
-    from quack.gemm_interface import gemm
+    from quack.gemm_interface import gemm, gemm_dact
 
-    functional_kernels = kernels()
+    kernels()
     rows, top_k = route_weights.shape
     scores = route_weights.reshape(-1).float().contiguous()
     if compute_precision in fp8.PRECISIONS:
@@ -322,7 +339,7 @@ def down_backward(
             limit=float(limit),
             cu_seqlens_m=offsets,
             A_idx=gather,
-            dynamic_scheduler=False,
+            dynamic_scheduler=_dynamic_rows(h),
         )
         ds = torch.empty_like(scores)
         ds[slots] = result["dscore"].to(ds.dtype)
@@ -332,21 +349,22 @@ def down_backward(
         a_prime = torch.empty(
             h.shape[0], w2_experts.shape[2], dtype=h.dtype, device=h.device
         )
-        functional_kernels.backward._down_projection_backward_act(
-            dout=grad_output_flat,
-            h=h,
-            w2=w2_experts.permute(1, 2, 0),
-            dh=dh,
-            ds=ds,
-            b2=None,
-            db2=None,
-            a_prime=a_prime,
-            topk_scores=scores,
-            expert_frequency_offset=offsets,
-            x_gather_idx=gather,
-            s_scatter_idx=scatter,
-            activation_type="swiglu",
+        # SonicMoE's bias-free backward wrappers hard-code static scheduling.
+        # Call the same Quack products directly and undo the route permutation.
+        _, _, dscore = gemm_dact(
+            grad_output_flat,
+            w2_experts,
+            PreAct=h,
+            activation="swiglu",
+            dx_out=dh,
+            postact_out=a_prime,
+            colvec_scale=scores[scatter],
+            colvec_reduce=True,
+            cu_seqlens_m=offsets,
+            A_idx=gather,
+            dynamic_scheduler=_dynamic_rows(h),
         )
+        ds[scatter] = dscore
     dw2 = None
     if need_weight:
         dw2 = torch.empty(
@@ -386,21 +404,20 @@ def up_backward(
 
     from ...kernels.quack_moe.reduce import reduce_expert_rows
 
-    functional_kernels = kernels()
+    kernels()
     width = h2_flat.shape[1]
     dh = dh.contiguous()  # an autograd cotangent need not be; the GEMM needs it so
     if compute_precision in fp8.PRECISIONS:
         dx_expanded = fp8.input_gradient_rows(dh, w13_experts, offsets, gate_up=True)
     else:
         dx_expanded = torch.empty(dh.shape[0], width, dtype=dh.dtype, device=dh.device)
-        functional_kernels.backward._up_projection_backward_act(
-            w1=w13_experts.permute(1, 2, 0),
-            dx_expanded=dx_expanded,
-            dh=dh,
-            db1=None,
-            expert_frequency_offset=offsets,
-            is_glu_activation=True,
-            concat_layout=True,
+        gemm(
+            dh,
+            w13_experts,
+            out=dx_expanded,
+            cu_seqlens_m=offsets,
+            concat_layout=("B",),
+            dynamic_scheduler=_dynamic_rows(dh),
         )
     dw13 = None
     if need_weight:

@@ -5,6 +5,21 @@ list. Ordinary MLOps SonicMoE calls and an engine's lowering or profiling of
 them receive the same defaults. Other architectures retain their candidate
 lists.
 
+For local BF16 routed MoE on Hopper, the provider passes
+`dynamic_scheduler=True` to Quack for gate/up, down, the fused activation
+and score backward, and the expanded input gradient. Clusters can claim
+another tile as soon as they finish their previous one. This helps when
+concurrent work delays some clusters. The launch still uses Quack's
+ordinary grid limit. The provider leaves NCCL and expert-parallel
+scheduling unchanged. Both weight gradients already use dynamic scheduling.
+
+The per-call flag is part of Quack's tuning key. A stored tile configuration
+can still show `is_dynamic_persistent=False` because Quack enables dynamic
+scheduling if either the call or the configuration requests it. On Hopper
+each dynamic call initializes its own one-element int32 tile counter.
+Rebuild and remeasure programs that used the previous schedule before
+executing them with this provider.
+
 Besides M=128, N=96 ping-pong candidates (both cluster shapes, with and
 without `swap_ab` where the epilogue allows it), nine exact configurations are
 added below; these rows are not expanded across swaps or cluster shapes.
@@ -62,12 +77,13 @@ preserved.
 The pinned epilogue frontend allocates reduction scratch for its candidate
 sweep and passes a smaller view to the selected kernel. The `sink_storage`
 compatibility patch preserves that backing extent, strides and storage offset
-in the warm-call recipe. A fresh process and a warmed call therefore request
-the same workspace; an allocator profile must include the backing allocation,
-not just the visible slice. The normal warm launch cache and selected kernels
-are retained. Each call owns its scratch, and caller-provided buffers keep their
-existing behavior. This patch is source-checked and included in provider cache
-identity; rebuild saved provider artifacts after changing the runtime version.
+in the warm-call recipe. On Hopper it also releases the dynamic tile counter
+immediately after launch, before the final reduction allocates its output.
+That matches the lifetime in the cold launch helper. A fresh process and a
+warmed call must request and release the same workspace in the same order.
+The normal warm launch cache and selected kernels are retained. Each call
+owns its scratch, and caller-provided buffers keep their existing behavior.
+The source-checked patch participates in the provider cache identity.
 
 Default winner results live under `~/.quack/cache`; compiled kernels use
 `/tmp/<user>/quack_cache`. `QUACK_CACHE_DIR` changes both. Use

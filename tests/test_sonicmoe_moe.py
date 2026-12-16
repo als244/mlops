@@ -291,6 +291,39 @@ def test_concentrated_routes_leave_empty_expert_gradients_zero(
 
 @pytest.mark.gpu
 @hopper
+def test_row_scheduling_preserves_weight_gradient_policy(monkeypatch):
+    from quack import gemm_interface
+
+    calls = []
+
+    def record(name):
+        original = getattr(gemm_interface, name)
+
+        def run(*args, **kwargs):
+            reduction = kwargs.get("cu_seqlens_k") is not None
+            calls.append((name, reduction, kwargs.get("dynamic_scheduler", False)))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(gemm_interface, name, run)
+
+    for name in ("gemm", "gemm_act", "gemm_dact"):
+        record(name)
+    _run(COMPOSED, 52, "softmax_then_topk", grad_dtype=torch.float32)
+    hopper_rows = torch.cuda.get_device_capability()[0] == 9
+    assert sorted(calls) == sorted(
+        [
+            ("gemm_act", False, hopper_rows),
+            ("gemm", False, hopper_rows),
+            ("gemm_dact", False, hopper_rows),
+            ("gemm", False, hopper_rows),
+            ("gemm", True, True),
+            ("gemm", True, True),
+        ]
+    )
+
+
+@pytest.mark.gpu
+@hopper
 @pytest.mark.parametrize("swiglu_limit", [None, LIMIT])
 def test_composed_forward_consumes_fused_swiglu(monkeypatch, swiglu_limit):
     from mlops.providers.sonicmoe import moe_composed
