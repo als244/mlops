@@ -3,8 +3,9 @@
 The pinned frontend allocates a sweep-sized buffer on a cold tuned call, then
 caches only the winning slice's shape. Replaying that recipe changes both the
 allocation size and the slice's strides. Record storage extent and view layout
-together so cold and warm calls have the same memory contract. Kernel selection,
-the warm launch fast path, and caller-provided buffers remain unchanged.
+together. Release the dynamic tile counter after launch in both paths so the
+final reduction sees the same allocation order. Kernel selection, the warm
+launch fast path, and caller-provided buffers remain unchanged.
 """
 
 import importlib
@@ -49,6 +50,9 @@ def apply():
         "buf = _t.empty(shape, dtype=_t.float32, device=A.device)": "buf = _mlops_allocate_sink(recipe, A.device)",
         "sink_shapes = tuple((name, tuple(b.shape)) for name, b in sink_bufs.items())": "sink_shapes = tuple((name, _mlops_sink_recipe(b)) "
         "for name, b in sink_bufs.items())",
+        # The cold path owns sem inside the launch helper. End its lifetime
+        # at the same point on cache hits, before _finalize_sink allocates.
+        "result = dict(outs) if store_d": "del sem\n            result = dict(outs) if store_d",
     }
     for before, after in replacements.items():
         if source.count(before) != 1:

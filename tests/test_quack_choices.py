@@ -475,6 +475,10 @@ def test_unrecognized_call_wrapper_is_not_hidden_by_wrapped_metadata(monkeypatch
 def test_actual_gemm_and_generated_epilogue_replay_without_tuning(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    from mlops.quack_runtime import initialize
+
+    # Install the provider before this test can populate Quack's JIT cache.
+    initialize()
     from quack.epilogue.library import scaled_residual
     from quack.gemm_interface import gemm, gemm_tuned
     from quack.gemm_runtime.autotune import _MOD_TUNERS

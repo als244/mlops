@@ -1,12 +1,14 @@
 """Cold and cached epilogue calls must preserve reduction-buffer storage."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 
-def test_cached_reduction_keeps_cold_backing_and_view(monkeypatch):
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_cached_reduction_keeps_cold_backing_and_view(monkeypatch, dynamic):
     pytest.importorskip("quack")
     from mlops.quack_runtime import initialize
 
@@ -21,6 +23,7 @@ def test_cached_reduction_keeps_cold_backing_and_view(monkeypatch):
 
     calls = []
     tunings = []
+    counters = []
     globals_ = EpiMod.__call__.__globals__
     monkeypatch.setitem(globals_, "get_device_capacity", lambda device: (9, 0))
     monkeypatch.setattr(
@@ -28,6 +31,10 @@ def test_cached_reduction_keeps_cold_backing_and_view(monkeypatch):
     )
 
     def launch(plan, a, b, out, c, operands, **kwargs):
+        counter = kwargs["tile_count_semaphore"]
+        assert (counter is not None) == dynamic
+        if dynamic:
+            counters.append(weakref.ref(counter))
         partials = operands["total"]
         out.copy_(a @ b)
         partials.copy_(torch.stack([half.sum(-1) for half in out.chunk(2, -1)], -1))
@@ -46,22 +53,40 @@ def test_cached_reduction_keeps_cold_backing_and_view(monkeypatch):
         # uses only two. Exercise the real frontend cache around a CPU launcher.
         partials = epi_args["total"][:, :2]
         plan = SimpleNamespace()
-        launch(plan, a, b, out, c, {"total": partials})
+        # The cold launch owns its counter only until the GEMM returns.
+        launch(
+            plan,
+            a,
+            b,
+            out,
+            c,
+            {"total": partials},
+            tile_count_semaphore=torch.zeros(1, dtype=torch.int32) if dynamic else None,
+        )
         return SimpleNamespace(
             sinks={"total": partials},
             plan=plan,
             config=SimpleNamespace(swap_ab=False, is_dynamic_persistent=False),
         )
 
+    finalize = EpiMod._finalize_sink
+
+    def check_lifetime(*args):
+        # LocalMotion records the order of both allocations and frees.
+        assert all(counter() is None for counter in counters)
+        return finalize(*args)
+
+    monkeypatch.setattr(EpiMod, "_finalize_sink", check_lifetime)
     monkeypatch.setitem(globals_, "run_gemm_epi_plan", launch)
     monkeypatch.setattr(autotune, "tuned_mod_gemm", tuned)
     a = torch.arange(32, dtype=torch.float32).reshape(8, 4) / 8
     b = torch.arange(64, dtype=torch.float32).reshape(4, 16) / 16
     expected = (a @ b).sum(-1)
     for _ in range(3):
-        result = reduction(a, b, dynamic_scheduler=False)
+        result = reduction(a, b, dynamic_scheduler=dynamic)
         torch.testing.assert_close(result["total"], expected)
     assert len(tunings) == 1  # Keep the ordinary fast path after the cold call.
+    assert len(counters) == (3 if dynamic else 0)
     assert calls == [(256, (8, 2), (8, 1), 0)] * 3
 
 
