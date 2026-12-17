@@ -7,6 +7,7 @@ from ...lora import parse_signature, signature
 from ...parameters import BF16ComputeWeight
 from ..config import _configuration, config_signature
 from ..operators import _fake_state as _base_fake_state
+from ..operators import _register_ordered_ops
 from ..parameters.components import COMPUTE_WEIGHT_TYPES
 from ..registry import _runtime
 from .parameters import token_outer_gradients
@@ -219,15 +220,12 @@ def _autograd(ctx, dy, _state):
 
 
 forward.register_autograd(_autograd, setup_context=_setup)
-from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
-
-_EFFECT_HANDLES = []
 for op in (forward, backward):
     for cls in COMPUTE_WEIGHT_TYPES:
         op.register_torch_dispatch(cls, _dispatch)
-for name in ("forward", "backward", "physical_forward", "physical_backward"):
-    _EFFECT_HANDLES.append(
-        _register_effectful_op(
-            getattr(torch.ops.mlops_ep_quack_lora, name).default, _EffectType.ORDERED
-        )
-    )
+
+_EFFECT_HANDLES = _register_ordered_ops(
+    torch.ops.mlops_ep_quack_lora,
+    forwards=("forward", "physical_forward"),
+    backwards=("backward", "physical_backward"),
+)

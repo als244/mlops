@@ -8,7 +8,7 @@ from torch import Tensor
 from ...block_fp8 import BlockFP8Weight
 from ..parameters import BF16ComputeWeight
 from .config import _configuration
-from .operators import _checked, _fake_state
+from .operators import _checked, _fake_state, _register_ordered_ops
 from .parameters.fp8 import QuackFP8Weight
 
 
@@ -208,24 +208,13 @@ def _autograd(ctx, dy, _state):
 
 
 _forward.register_autograd(_autograd, setup_context=_setup)
-from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
-
-_EFFECT_HANDLES = []
 for op in (_forward, _backward_op):
     op.register_torch_dispatch(BF16ComputeWeight, _dispatch)
     op.register_torch_dispatch(QuackFP8Weight, _fp8_dispatch)
     op.register_torch_dispatch(BlockFP8Weight, _fp8_dispatch)
-for name in (
-    "forward",
-    "backward",
-    "bf16_forward",
-    "bf16_backward",
-    "fp8_forward",
-    "fp8_backward",
-):
-    _EFFECT_HANDLES.append(
-        _register_effectful_op(
-            getattr(torch.ops.mlops_ep_quack_shared_v1, name).default,
-            _EffectType.ORDERED,
-        )
-    )
+
+_EFFECT_HANDLES = _register_ordered_ops(
+    torch.ops.mlops_ep_quack_shared_v1,
+    forwards=("forward", "bf16_forward", "fp8_forward"),
+    backwards=("backward", "bf16_backward", "fp8_backward"),
+)

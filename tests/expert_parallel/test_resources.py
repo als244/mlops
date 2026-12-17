@@ -134,3 +134,25 @@ def test_portable_lora_owns_factors_and_preserves_its_runtime_contract(
     a.close()
     b.close()
     assert _RUNTIMES == before
+
+
+@pytest.mark.parametrize(
+    "namespace, prefixes",
+    [
+        ("mlops_ep_quack_v1", ("", "bf16_", "fp8_")),
+        ("mlops_ep_quack_shared_v1", ("", "bf16_", "fp8_")),
+        ("mlops_ep_quack_lora", ("", "physical_")),
+    ],
+)
+def test_only_expert_forwards_allow_ordered_replay(namespace, prefixes):
+    from torch._higher_order_ops.effects import _EffectType, _get_effect
+
+    from mlops.expert_parallel.quack import shared_operators  # noqa: F401
+
+    for prefix in prefixes:
+        for phase in ("forward", "backward"):
+            op = getattr(getattr(torch.ops, namespace), prefix + phase).default
+            assert _get_effect(op) is _EffectType.ORDERED
+            assert getattr(op, "replayable_ordered_forward", False) is (
+                phase == "forward"
+            )

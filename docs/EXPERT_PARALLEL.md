@@ -310,6 +310,19 @@ BF16 parameter tensors, choose `weight_grad_dtype=torch.bfloat16` (or
 checks below validate computation and returned gradients, not arbitrary
 optimizer implementations.
 
+### Replaying ordered expert operations
+
+Quack registers the full, shared-expert and LoRA forward overloads,
+including their physical tensor variants, with
+`replayable_ordered_forward = True`. They stay ordered PyTorch operations.
+A training compiler may regenerate the dispatched rows and gate/up
+preactivations inside backward while retaining the original route choices.
+Replay repeats communication. Every rank must participate in the same
+order with the same local inputs, routes and pre-update parameters as in
+forward. Providers must finish using the shared communication buffers
+before another call reuses them. Backward writes gradients and has no
+replay declaration.
+
 ### Optimizer publication
 
 FP8 parameters also support optimizer publication through

@@ -211,23 +211,29 @@ def _autograd(ctx, dy, _state):
 
 
 _forward.register_autograd(_autograd, setup_context=_setup)
-from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 
-_EFFECT_HANDLES = []
+
+def _register_ordered_ops(namespace, *, forwards, backwards):
+    from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+
+    # Expert forward can be replayed by every rank in the same order with
+    # the original routes and weights. Backward writes gradient accumulators.
+    handles = []
+    for name in (*forwards, *backwards):
+        target = getattr(namespace, name).default
+        handles.append(_register_effectful_op(target, _EffectType.ORDERED))
+        if name in forwards:
+            target.replayable_ordered_forward = True
+    return handles
+
+
 for op in (_forward, _backward_op):
     op.register_torch_dispatch(BF16ComputeWeight, _dispatch)
     op.register_torch_dispatch(QuackFP8Weight, _fp8_dispatch)
     op.register_torch_dispatch(BlockFP8Weight, _fp8_dispatch)
-for name in (
-    "forward",
-    "backward",
-    "bf16_forward",
-    "bf16_backward",
-    "fp8_forward",
-    "fp8_backward",
-):
-    _EFFECT_HANDLES.append(
-        _register_effectful_op(
-            getattr(torch.ops.mlops_ep_quack_v1, name).default, _EffectType.ORDERED
-        )
-    )
+
+_EFFECT_HANDLES = _register_ordered_ops(
+    torch.ops.mlops_ep_quack_v1,
+    forwards=("forward", "bf16_forward", "fp8_forward"),
+    backwards=("backward", "bf16_backward", "fp8_backward"),
+)
