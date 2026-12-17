@@ -68,7 +68,7 @@ backend libraries; MoonEP must also be installed by the script above.
 Small, source-checked compatibility patches are isolated in this package's
 `_compat/` and, for Quack, in `mlops/quack_runtime/` (shared with the
 SonicMoE provider):
-MoonEP singleton support, its planner compiler compatibility fix, Quack's
+MoonEP singleton support, local duplicate handling, its planner compiler fix, Quack's
 one-stage SM90 pipeline correction, its
 extended autotuning candidates, and its tuning sweeps, which bound rotation
 copies, preserve only the operands a candidate can overwrite and, under a
@@ -83,6 +83,13 @@ including EP2, E192, top-k 4 and 65,536 tokens/rank. Communication kernels and
 Quack/TE computation retain their usual compiler settings. The fix applies
 automatically when constructing a buffer or loading either implementation;
 applications do not need environment variables or modified MoonEP installations.
+
+MoonEP expands duplicate rows after dispatch and sums them before combine.
+These two local kernels use ordinary CUDA launches. Each block handles
+independent groups of rows, so it can start while NCCL occupies other SMs.
+The local grid size still follows MoonEP's default or `MOONEP_NUM_SMS_DEDUP`.
+The cross-rank dispatch and combine kernels retain cooperative launches,
+their barriers and the separate `num_comm_sms` setting.
 
 ## Basic use
 

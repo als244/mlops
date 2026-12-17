@@ -1,6 +1,7 @@
 """Large-token MoonEP planning and repeated saved-plan communication checks."""
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 
@@ -17,14 +18,28 @@ def main():
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args()
     initialize_group()
-    from moonep import planning
+    from moonep import combine, combine_prologue, dispatch, dispatch_epilogue, planning
 
     from mlops.expert_parallel import QuackMoEConfig, create_buffer
-    from mlops.expert_parallel._compat import initialize_moonep, moonep_compiler
+    from mlops.expert_parallel._compat import (
+        initialize_moonep,
+        moonep_compiler,
+        moonep_local,
+    )
 
+    # The network kernels must still admit the entire grid for their barriers.
+    transport = (dispatch.DispatchKernel, combine.CombineKernel)
+    launches = [kernel.__call__ for kernel in transport]
     initialize_moonep()
     assert planning._mlops_planner_opt_level == 2
     assert moonep_compiler.apply() is False, "patch must be idempotent"
+    assert moonep_local.apply() is False, "patch must be idempotent"
+    assert launches == [kernel.__call__ for kernel in transport]
+    for kernel in (
+        dispatch_epilogue.DispatchEpilogueKernel,
+        combine_prologue.CombinePrologueKernel,
+    ):
+        assert "cooperative=False" in inspect.getsource(kernel.__call__)
     rank, world = dist.get_rank(), dist.get_world_size()
     config = QuackMoEConfig(
         ep_size=world,
