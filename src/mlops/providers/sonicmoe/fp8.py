@@ -384,7 +384,7 @@ def input_gradient_rows(cotangent, weight: Weight, offsets, gather=None, gate_up
 
 @lru_cache(maxsize=1)
 def _lora_up_epilogue():
-    from quack.activation import swiglu
+    from quack import activation as activations
     from quack.epilogue.frontend import gemm_epilogue
     from quack.epilogue.math import unpack
     from quack.epilogue.ops import ColVecLoad, RowVecLoad
@@ -397,7 +397,7 @@ def _lora_up_epilogue():
     def scaled_swiglu_add(acc, c, xs, ws):
         value = acc * xs * ws + c
         gate, up = unpack(value)
-        return {"D": value, "postact": swiglu(gate, up)}
+        return {"D": value, "postact": activations.swiglu(gate, up)}
 
     return scaled_swiglu_add
 

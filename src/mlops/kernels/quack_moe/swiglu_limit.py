@@ -28,7 +28,7 @@ from __future__ import annotations
 from cutlass import Boolean, Float32, const_expr, cute
 from cutlass._mlir.dialects import arith
 from cutlass.cutlass_dsl import dsl_user_op
-from quack.activation import dswiglu, swiglu
+from quack import activation as activations
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.math import F2, pack, unpack
 from quack.epilogue.ops import ColVecLoad, ColVecReduce, RowVecLoad, Scalar
@@ -104,7 +104,10 @@ def _up_mask(grad, raw, limit, *, loc=None, ip=None):
 def swiglu_clamped(gate, up, limit):
     """``silu(min(gate, limit)) * clamp(up, -limit, limit)``."""
     g, u = clamp_gate_up(gate, up, limit)
-    return swiglu(g, u)
+    # Use the versioned Quack module. Capturing a decorated activation as a
+    # global function also fingerprints CUTLASS's mutable source-location
+    # flag. That can give Measure and Execute different tuning keys.
+    return activations.swiglu(g, u)
 
 
 def dswiglu_clamped(gate, up, dout, limit):
@@ -112,7 +115,7 @@ def dswiglu_clamped(gate, up, dout, limit):
     ``gate, up``: Quack's ``dswiglu`` at the clamped values, masked where a
     value was clipped."""
     g, u = clamp_gate_up(gate, up, limit)
-    dg, du, out = dswiglu(g, u, dout)
+    dg, du, out = activations.dswiglu(g, u, dout)
     return _gate_mask(dg, gate, limit), _up_mask(du, up, limit), out
 
 

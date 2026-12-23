@@ -11,7 +11,7 @@ behind a BF16 fallback.
 import itertools
 
 import torch
-from quack.activation import dswiglu, swiglu
+from quack import activation as activations
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.math import pack, unpack
 from quack.epilogue.ops import ColVecLoad, ColVecReduce, RowVecLoad
@@ -35,7 +35,7 @@ from mlops.kernels.quack_moe.wgrad import expert_weight_gradient, scaled_fp8
 def scaled_swiglu(acc, xs, ws):
     value = acc * xs * ws
     gate, up = unpack(value)
-    return {"D": value, "postact": swiglu(gate, up)}
+    return {"D": value, "postact": activations.swiglu(gate, up)}
 
 
 @gemm_epilogue(
@@ -54,7 +54,7 @@ def scaled_weighted_output(acc, xs, ws, score):
 def scaled_swiglu_backward(acc, c, xs, ws, score):
     gate, up = unpack(c)
     r = acc * xs * ws
-    dg, du, activation = dswiglu(gate, up, r * score)
+    dg, du, activation = activations.dswiglu(gate, up, r * score)
     return {"D": pack(dg, du), "postact": activation * score, "dscore": (activation, r)}
 
 

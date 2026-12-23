@@ -19,6 +19,29 @@ from mlops.quack_runtime._cache_scope import QuackCalls
 quack = pytest.importorskip("quack.autotuner")
 
 
+def test_swiglu_tuning_keys_ignore_cutlass_source_location_tracking(monkeypatch):
+    """An earlier compilation can enable diagnostic tracking before Measure."""
+    from cutlass._mlir_helpers import op
+    from quack.gemm_runtime.identity import function_semantic_key
+
+    from mlops.kernels.quack_moe import fp8, swiglu_limit
+    from mlops.providers.sonicmoe.fp8 import _lora_up_epilogue
+
+    epilogues = (
+        swiglu_limit.swiglu_limit,
+        swiglu_limit.dswiglu_limit_scored,
+        swiglu_limit.scaled_swiglu_limit,
+        swiglu_limit.scaled_dswiglu_limit_scored,
+        fp8.scaled_swiglu,
+        fp8.scaled_swiglu_backward,
+        _lora_up_epilogue(),
+    )
+    for enabled in (False, True):
+        monkeypatch.setattr(op, "_ENABLE_FRAME_FILTERING", enabled)
+        for mod in epilogues:
+            assert function_semantic_key(mod.fn) == mod.semantic_key[0]
+
+
 def host_calls():
     # Isolate real host recipes independently of binary packaging. The complete
     # provider uses the same declared slots plus its explicit compiler inventory.
