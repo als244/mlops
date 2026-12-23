@@ -141,7 +141,9 @@ def _table_backward_op(
 @_table_backward_op.register_fake
 def _backward_fake(grad_output, positions, base, cosine, sine):
     del positions, base, cosine, sine
-    return torch.empty_like(grad_output)
+    # rope_backward materializes its input in row-major order even if the
+    # cotangent comes from a transposed head exchange.
+    return torch.empty_like(grad_output, memory_format=torch.contiguous_format)
 
 
 def _setup_context(ctx, inputs, output):
@@ -204,7 +206,9 @@ def _analytic_backward_op(
 @_analytic_backward_op.register_fake
 def _analytic_backward_fake(grad_output, positions, base, cosine, sine):
     del positions, base, cosine, sine
-    return torch.empty_like(grad_output)
+    # rope_backward materializes its input in row-major order even if the
+    # cotangent comes from a transposed head exchange.
+    return torch.empty_like(grad_output, memory_format=torch.contiguous_format)
 
 
 def _analytic_autograd_backward(ctx, grad_output):

@@ -10,8 +10,9 @@ from mlops.kernels.kda import execution
 
 
 @pytest.mark.parametrize("recompute_intra", [False, True])
+@pytest.mark.parametrize("distributed", [False, True])
 def test_backward_releases_private_scratch_before_later_allocations(
-    monkeypatch, recompute_intra
+    monkeypatch, recompute_intra, distributed
 ):
     references = {}
 
@@ -37,19 +38,33 @@ def test_backward_releases_private_scratch_before_later_allocations(
     def intra_forward(**kwargs):
         return (*factors(), scratch("aqk"), scratch("akk"))
 
-    def state_forward(*args):
+    context = initial = None
+    if distributed:
+        context = types.SimpleNamespace(
+            first=object(), last=object(), backward=lambda *_: scratch("terminal")
+        )
+        initial = object()
+
+    def state_forward(*args, boundary):
+        assert boundary == ((context.first, initial) if distributed else None)
         return scratch("h"), scratch("v_new")
 
     def d_av(**kwargs):
         released("u")
         return scratch("daqk"), scratch("dv_first")
 
-    def state_backward(*args):
+    def state_backward(*args, boundary):
+        if distributed:
+            assert boundary == (context.last, references["terminal"]())
+        else:
+            assert boundary is None
         if recompute_intra:
             released("aqk")
         return scratch("dh"), scratch("dv_second")
 
     def wy(**kwargs):
+        if distributed:
+            released("terminal")
         released("w", "qg", "kg", "dv_first")
         return tuple(
             scratch(name)
@@ -91,6 +106,8 @@ def test_backward_releases_private_scratch_before_later_allocations(
         None,
         1.0,
         recompute_intra=recompute_intra,
+        context=context,
+        initial=initial,
     )
     assert result == tuple(
         references[name]() for name in ("dq", "dk", "dv", "dg", "db")

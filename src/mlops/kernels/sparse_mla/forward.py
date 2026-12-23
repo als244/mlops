@@ -28,6 +28,7 @@ def sparse_mla_fwd(
     num_stages=2,
     threads=128,
     head_tile=16,
+    preselected=False,
 ):
     assert dim == tilelang.math.next_power_of_2(dim), (
         f"haven't check padding correctness yet, dim={dim}"
@@ -109,7 +110,8 @@ def sparse_mla_fwd(
         b_i, g_i = by, bz
         s_i = bx if REPLICATE_H == 1 else (bx // REPLICATE_H)
         q_i = s_i
-        max_kv_i = q_i
+        # Sharded queries carry global causal indices. Exclude the padded KV row.
+        max_kv_i = seq_len_kv - 2 if preselected else q_i
 
         H0 = g_i * padded_H + (
             0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * head_tile

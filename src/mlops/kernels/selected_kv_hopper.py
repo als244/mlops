@@ -2,12 +2,12 @@
 
 from functools import cache
 
-import torch
+from ._nvrtc import compile_kernel
 
 # Each warp owns 64 features of eight physical keys. Two records supply
 # 2 x 8 query heads, exactly the contraction dimension of one BF16 MMA.
 _COMMON = r"""
-constexpr int Slots = 513, Window = 2048, Heads = 16, Width = 256, Groups = 2;
+constexpr int Slots = 513, Heads = 16, Width = 256, Groups = 2;
 constexpr int Features = 64;
 
 __device__ __forceinline__ unsigned transpose(unsigned x) {
@@ -77,7 +77,8 @@ __device__ __forceinline__ Record read_record(
     int member, int first, int group, int feature, int key, int h, bool valid
 ) {
     // A second slot >= Slots encodes the shift of a single four-key block.
-    int row = member >> 20, left = (member >> 10) & 1023, right = member & 1023;
+    // The 4096-query window uses all 12 high bits, including bit 31.
+    int row = unsigned(member) >> 20, left = (member >> 10) & 1023, right = member & 1023;
     bool paired = right < Slots;
     int col = paired ? key : key - (right - Slots);
     int slot = (paired && key >= 4) ? right : left;
@@ -112,10 +113,10 @@ __device__ __forceinline__ Record read_record(
 __global__ void mlops_selected_gqa_backward_kv(
     const unsigned* q, const unsigned* grad, const unsigned* coeff,
     const int* counts, const int* ends, const int* job_ends, const int* jobs,
-    const int* members, float* dk, float* dv, int first, int tokens, int per_job
+    const int* members, float* dk, float* dv, int first, int tokens, int per_job, int keys
 ) {
     int job = blockIdx.x, group = blockIdx.y, batch = blockIdx.z;
-    int bins = (tokens + 3) / 4;
+    int bins = (keys + 3) / 4;
     job_ends += 1LL * batch * bins;
     if (job >= job_ends[bins - 1]) return;
 
@@ -129,8 +130,8 @@ __global__ void mlops_selected_gqa_backward_kv(
     coeff += 1LL * batch * Window * Slots * Groups * 4 * 8;
     q += 1LL * batch * tokens * Heads * Width / 2;
     grad += 1LL * batch * tokens * Heads * Width / 2;
-    dk += 1LL * batch * tokens * Groups * Width;
-    dv += 1LL * batch * tokens * Groups * Width;
+    dk += 1LL * batch * keys * Groups * Width;
+    dv += 1LL * batch * keys * Groups * Width;
 
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int key = lane >> 2, h = lane & 3, feature = warp * Features;
@@ -172,7 +173,7 @@ __global__ void mlops_selected_gqa_backward_kv(
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int row = 0; row < 8; ++row) {
-            if (bin * 4 + row < tokens) {
+            if (bin * 4 + row < keys) {
                 int addr = ((bin * 4 + row) * Groups + group) * Width;
                 unsigned xaddr = __cvta_generic_to_shared(&tile[0][row][0]);
                 unsigned yaddr = __cvta_generic_to_shared(&tile[1][row][0]);
@@ -191,13 +192,15 @@ __global__ void mlops_selected_gqa_backward_kv(
 
 
 @cache
-def pack_kernel(device):
-    with torch.cuda.device(device):
-        return torch.cuda._compile_kernel(_PACK, "mlops_pack_selected_kv_inputs")
+def pack_kernel(device, *, window=2048):
+    source = f"constexpr int Window = {window};\n" + _PACK
+    return compile_kernel(device, source, "mlops_pack_selected_kv_inputs")
 
 
 @cache
-def kv_kernel(device, *, packed=False):
-    with torch.cuda.device(device):
-        source = f"constexpr bool Packed = {int(packed)};\n" + _REDUCE
-        return torch.cuda._compile_kernel(source, "mlops_selected_gqa_backward_kv")
+def kv_kernel(device, *, packed=False, window=2048):
+    source = (
+        f"constexpr bool Packed = {int(packed)};\n"
+        f"constexpr int Window = {window};\n" + _REDUCE
+    )
+    return compile_kernel(device, source, "mlops_selected_gqa_backward_kv")

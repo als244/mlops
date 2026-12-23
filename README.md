@@ -35,6 +35,7 @@ and expert-parallel setup. Importing mlops does not initialize the GPU.
 | Task | Guide |
 | --- | --- |
 | Find a tensor operation or its shape/dtype rules | [Operations](docs/OPS.md) |
+| Split packed attention across workers | [Context parallelism](docs/ATTENTION.md#context-parallelism) |
 | Select or diagnose an implementation | [Dispatch](docs/DISPATCH.md) |
 | Add LoRA or configure AdamW | [LoRA](docs/LORA.md), [optimizers](docs/OPTIMIZERS.md) |
 | Train with bounded CE or policy-loss heads | [Objectives](docs/OBJECTIVES.md) |

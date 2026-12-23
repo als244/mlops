@@ -55,7 +55,7 @@ def _physical(q, kv, indices, q_rope=None, k_rope=None):
     query = query.unsqueeze(0).contiguous()
     values = values.unsqueeze(0).unsqueeze(2).contiguous()
     ids = F.pad(indices, (0, (-indices.shape[-1]) % _FORWARD_BLOCK), value=-1)
-    ids = torch.where(ids >= 0, ids, q.shape[0]).to(torch.int32)
+    ids = torch.where(ids >= 0, ids, kv.shape[0]).to(torch.int32)
     return query, values, ids[None, :, None, :].contiguous()
 
 
@@ -125,7 +125,8 @@ def _run_forward(q, kv, indices, scale, q_rope=None, k_rope=None):
     query, values, ids = _physical(q, kv, indices, q_rope, k_rope)
     q_start = torch.zeros(1, dtype=torch.int32, device=q.device)
     output, lse = sparse_mla_fwd(
-        query, values, ids, q_start, q.shape[1], q.shape[-1], 64, ids.shape[-1], 1, 1, scale, True, True
+        query, values, ids, q_start, q.shape[1], q.shape[-1], 64, ids.shape[-1], 1, 1, scale, True, True,
+        preselected=q.shape[0] != kv.shape[0],
     )
     return output.squeeze(0), lse.squeeze(0)
 

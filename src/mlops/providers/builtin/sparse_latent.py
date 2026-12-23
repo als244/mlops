@@ -52,7 +52,7 @@ def _physical(q, kv, indices, q_rope=None, k_rope=None, block=32):
     query = query.unsqueeze(0).contiguous()
     values = values.unsqueeze(0).unsqueeze(2).contiguous()
     ids = F.pad(indices, (0, (-indices.shape[-1]) % block), value=-1)
-    ids = torch.where(ids >= 0, ids, q.shape[0]).to(torch.int32)
+    ids = torch.where(ids >= 0, ids, kv.shape[0]).to(torch.int32)
     return query, values, ids[None, :, None, :].contiguous()
 
 
@@ -79,6 +79,7 @@ def _run_forward(q, kv, indices, scale, q_rope=None, k_rope=None):
         64,
         ids.shape[-1],
         sm_scale=scale,
+        preselected=q.shape[0] != kv.shape[0],
         block_I=tiles["block_I"],
         threads=tiles["threads"],
         head_tile=tiles["head_tile"],
@@ -128,11 +129,12 @@ def _run_backward(dy, q, kv, indices, output, lse, scale, q_rope=None, k_rope=No
         64,
         ids.shape[-1],
         sm_scale=scale,
+        preselected=q.shape[0] != kv.shape[0],
         head_tile=tiles["bwd_head_tile"],
         block_size=tiles["bwd_block"],
     )
     dkv = postprocess(dkv, q.shape[-1], 64)
-    return dq[0], dkv[0, : q.shape[0], 0]
+    return dq[0], dkv[0, : kv.shape[0], 0]
 
 
 @_backward.register_fake

@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._nvrtc import compile_kernel
+
 _RANK = r"""
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
@@ -145,9 +147,6 @@ __global__ void rank_physical_blocks(
 @cache
 def rank_kernel(device):
     """Load one NVRTC module per CUDA device when the toolkit supplies CUB."""
-    compile_kernel = getattr(torch.cuda, "_compile_kernel", None)
-    if compile_kernel is None:
-        return None
     roots = [Path(os.environ[k]) for k in ("CUDA_HOME", "CUDA_PATH") if k in os.environ]
     if nvcc := shutil.which("nvcc"):
         roots.append(Path(nvcc).resolve().parents[1])
@@ -156,13 +155,13 @@ def rank_kernel(device):
         include = root / "include"
         for headers in (include / "cccl", include):
             if (headers / "cub/block/block_radix_sort.cuh").is_file():
-                with torch.cuda.device(device):
-                    return compile_kernel(
-                        _RANK,
-                        "rank_physical_blocks",
-                        cuda_include_dirs=[str(headers), str(include)],
-                        nvcc_options=["--std=c++17"],
-                    )
+                return compile_kernel(
+                    device,
+                    _RANK,
+                    "rank_physical_blocks",
+                    cuda_include_dirs=[str(headers), str(include)],
+                    nvcc_options=["--std=c++17"],
+                )
     return None
 
 
@@ -199,7 +198,9 @@ def _score_physical_blocks(
     )
 
 
-def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
+def select_physical_blocks(
+    q, pooled, ends, positions, block_size, selected, *, origin=0, wide_scores=False
+):
     """Try a bounded causal-prefix scorer on complete physical tiles."""
     batch, tokens = positions.shape
     pools = pooled.shape[1]
@@ -210,9 +211,10 @@ def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
         and q.dtype == torch.bfloat16
         and q.stride(-1) == 1
         and ends.dtype == positions.dtype == torch.int64
-        and pools * 4 == tokens
+        and origin + tokens <= pools * 4
+        and pools % 128 == 0
         and tokens >= 8192
-        and tokens <= 1 << 20
+        and pools * 4 <= 1 << 20
         and tokens % 1024 == 0
     ):
         return False
@@ -222,7 +224,11 @@ def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
 
     # A tile of 1024 queries fits in 256 MiB through 256K. Smaller L2
     # caches favor 512 queries at that length. Bound scratch for longer runs.
-    cap = 256 if torch.cuda.get_device_capability(q.device) == (9, 0) else 128
+    cap = 128
+    if torch.cuda.get_device_capability(q.device) == (9, 0):
+        # Ranking has one CTA per query. Give a sharded 1M bank at least
+        # 512 independent rows per launch. Keep the unsharded allocation.
+        cap = 512 if wide_scores else 256
     tile = 1024
     while tile * pools * 4 > cap << 20:
         tile //= 2
@@ -232,7 +238,7 @@ def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
             span = slice(first, first + tile)
             # The last visible end cannot be in a later physical group.
             # Only the last tile of keys can contain future or empty groups.
-            width = triton.cdiv(first + tile, 4 * 128) * 128
+            width = triton.cdiv(origin + first + tile, 4 * 128) * 128
             scores = scratch[: tile * width].view(tile, width)
             _score_physical_blocks[(tile // 64, width // 128)](
                 q[b, span],
@@ -240,7 +246,7 @@ def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
                 ends[b],
                 positions[b, span],
                 scores,
-                first,
+                first + origin,
                 width,
                 q.stride(1),
                 q.stride(2),
@@ -254,7 +260,7 @@ def select_physical_blocks(q, pooled, ends, positions, block_size, selected):
                     ends[b],
                     positions[b, span],
                     selected[b, span],
-                    first,
+                    first + origin,
                     width,
                 ],
             )

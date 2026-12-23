@@ -93,3 +93,24 @@ def test_thousands_of_empty_sequence_slots_preserve_selection():
 
 
 pytestmark = pytest.mark.gpu
+
+
+@pytest.mark.parametrize("pool,top_k", [(1, 8), (4, 16), (4, 128)])
+@pytest.mark.parametrize("wide", [False, True])
+def test_local_queries_use_global_document_and_pool_offsets(
+    pool, top_k, wide, monkeypatch
+):
+    from mlops.kernels.pooled_indexer_runtime import pooled_topk as select
+
+    if wide:
+        monkeypatch.setattr(kernels, "_SELECT_POOLS_LIMIT", 0)
+    args, _ = _inputs((7, 0, 46, 11), pool=pool)
+    q, key, gates, weights, bias, ends = (*args[:5], args[-1].cuda())
+    full = select(q, key, gates, weights, bias, ends, top_k)
+    # A rank holds fewer queries than top_k and the cut splits a pool.
+    for start in range(0, len(q), 8):
+        rows = slice(start, start + 8)
+        local = select(
+            q[rows], key, gates, weights[rows], bias, ends, top_k, origin=start
+        )
+        assert torch.equal(local, full[rows])

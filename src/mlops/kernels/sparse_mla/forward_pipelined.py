@@ -1,10 +1,11 @@
 # Adapted from tile-ai/tilelang, commit 194c1b897aa5269e9a89d44c88efdf578a3df620,
 # examples/deepseek_v32/sparse_mla_fwd_pipelined.py. Copyright TileLang
 # contributors. MIT license: TILELANG_LICENSE.
-# Kernel arithmetic retained. Three changes, each marked PATCH: a masked row
+# Kernel arithmetic retained. Four changes, each marked PATCH: a masked row
 # gathers row 0 instead of leaving stale shared memory under its zero
 # probability (which could be NaN), the log2-domain LSE is stored (upstream
-# leaves it uninitialized), and a zero tail width is accepted.
+# leaves it uninitialized), a zero tail width is accepted and local queries can
+# consume global indices.
 import tilelang
 from tilelang import language as T
 
@@ -31,6 +32,7 @@ def sparse_mla_fwd(
     block_I=64,
     num_stages=2,
     threads=384,
+    preselected=False,
 ):
     assert dim == tilelang.math.next_power_of_2(dim), f"haven't check padding correctness yet, dim={dim}"
     assert tail_dim == 0 or tail_dim == tilelang.math.next_power_of_2(tail_dim), f"haven't check padding correctness yet, dim={tail_dim}"  # PATCH: allow no tail
@@ -53,7 +55,6 @@ def sparse_mla_fwd(
     dtype = T.bfloat16
     accum_dtype = T.float32
 
-    G = kv_group
     H = head_kv
     padded_H = max(tilelang.math.next_power_of_2(head_kv), 16)
     if padded_H != H:
@@ -111,7 +112,8 @@ def sparse_mla_fwd(
         b_i, g_i = by, bz
         s_i = (bx + (KV_stride - 1 if CP0 else 0)) if REPLICATE_H == 1 else (bx // REPLICATE_H + (KV_stride - 1 if CP0 else 0))
         q_i = q_start_index_s[0] + s_i
-        max_kv_i = (q_i + 1 - KV_stride) // KV_stride
+        # PATCH: Sharded queries carry global causal indices. Exclude the padded KV row.
+        max_kv_i = seq_len_kv - 2 if preselected else (q_i + 1 - KV_stride) // KV_stride
 
         H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64)
         H1 = H0 + H_per_block

@@ -25,6 +25,8 @@ def _selected_block_gqa(
     DQ,
     DK,
     DV,
+    origin,
+    KEYS: tl.constexpr,
     T: tl.constexpr,
     H: tl.constexpr,
     G: tl.constexpr,
@@ -47,7 +49,7 @@ def _selected_block_gqa(
     q_mask = h < H // G
     q = tl.load(Q + q_offsets, q_mask[:, None], 0)
     starts = STARTS + (batch.to(tl.int64) * T + token) * COUNT
-    kv_base = (batch.to(tl.int64) * T * G + group) * D
+    kv_base = (batch.to(tl.int64) * KEYS * G + group) * D
     scale: tl.constexpr = D**-0.5
     acc = tl.zeros((HEAD_TILE, D), tl.float32)
     if BACKWARD:
@@ -62,7 +64,7 @@ def _selected_block_gqa(
         column = tile * TILE + n
         start = tl.load(starts + column // BLOCK, column < COUNT * BLOCK, -1)
         row = start + column % BLOCK
-        valid = (start >= 0) & (row <= token)
+        valid = (start >= 0) & (row <= origin + token)
         offsets = kv_base + row[:, None].to(tl.int64) * (G * D) + c[None, :]
         k = tl.load(K + offsets, valid[:, None], 0)
         v = tl.load(V + offsets, valid[:, None], 0)
@@ -93,7 +95,7 @@ def _selected_block_gqa(
         tl.store(LSE + q_base + h, lse, q_mask)
 
 
-def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
+def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None, origin=0):
     batch, tokens, heads, width = q.shape
     groups = k.shape[2]
     backward = grad is not None
@@ -125,6 +127,8 @@ def apply(q, k, v, starts, block_size, *, grad=None, out=None, lse=None):
         dq,
         dk,
         dv,
+        origin,
+        k.shape[1],
         tokens,
         heads,
         groups,
@@ -176,7 +180,16 @@ def block_scores(q, pooled, ends, positions, first, block_size, *, out=None):
 
 
 def select_block_starts(
-    q, pooled, ends, positions, block_size, selected, *, physical_blocks=False
+    q,
+    pooled,
+    ends,
+    positions,
+    block_size,
+    selected,
+    *,
+    physical_blocks=False,
+    origin=0,
+    wide_scores=False,
 ):
     """Score a bounded batch of queries and write their ordered physical starts."""
     from .compressed_block_ranking import _rank_compressed_blocks
@@ -184,7 +197,16 @@ def select_block_starts(
     if physical_blocks:
         from .physical_block_ranking import select_physical_blocks
 
-        if select_physical_blocks(q, pooled, ends, positions, block_size, selected):
+        if select_physical_blocks(
+            q,
+            pooled,
+            ends,
+            positions,
+            block_size,
+            selected,
+            origin=origin,
+            wide_scores=wide_scores,
+        ):
             return selected
 
     batch, tokens = positions.shape
@@ -213,7 +235,7 @@ def select_block_starts(
                 pooled[b],
                 ends[b],
                 positions[b, span],
-                first,
+                origin + first,
                 block_size,
                 out=ranked,
             )
@@ -223,7 +245,7 @@ def select_block_starts(
                 positions[b, span],
                 selected[b, span],
                 shortlist,
-                first,
+                origin + first,
                 pools,
                 block_size,
                 keep,

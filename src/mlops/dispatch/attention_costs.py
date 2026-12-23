@@ -84,14 +84,14 @@ def pooled_topk(
         return CostHints(notes=("pooled top-k selection has no gradient",))
     tokens, heads, width = q.shape
     pool = position_bias.shape[0]
-    pools = tokens // pool
+    pools = key.shape[0] // pool
     work = (
         0
-        if tokens <= top_k
+        if key.shape[0] <= top_k
         else (
             2 * tokens * heads * width * pools
             + 3 * tokens * heads * pools
-            + (5 * tokens * width if pool > 1 else 0)
+            + (5 * key.shape[0] * width if pool > 1 else 0)
         )
     )
     return CostHints(

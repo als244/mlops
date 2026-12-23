@@ -7,8 +7,8 @@ from mlops import explicit, sparse_latent_attention
 
 
 def reference(q, kv, qp, kp, ids, scale):
-    tokens = q.shape[0]
-    selected = torch.zeros(tokens, tokens + 1, device=q.device, dtype=torch.bool)
+    tokens = kv.shape[0]
+    selected = torch.zeros(q.shape[0], tokens + 1, device=q.device, dtype=torch.bool)
     selected.scatter_(1, torch.where(ids >= 0, ids, tokens).long(), True)
     logits = torch.einsum("thd,sd->hts", q.float(), kv.float())
     logits += torch.einsum("thr,sr->hts", qp.float(), kp.float())
@@ -20,14 +20,15 @@ def reference(q, kv, qp, kp, ids, scale):
 
 @pytest.mark.parametrize("heads,width", [(16, 64), (64, 512)])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_positional_tail_attention_and_all_gradients(heads, width, compiled):
+@pytest.mark.parametrize("origin", [0, 47])
+def test_positional_tail_attention_and_all_gradients(heads, width, compiled, origin):
     torch.manual_seed(114)
     tokens = 47
     shapes = (
         (tokens, heads, width),
-        (tokens, width),
+        (tokens + origin, width),
         (tokens, heads, 64),
-        (tokens, 64),
+        (tokens + origin, 64),
     )
     values = tuple(
         torch.randn(s, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -39,8 +40,8 @@ def test_positional_tail_attention_and_all_gradients(heads, width, compiled):
     q, kv, qp, kp = values
     ids = torch.full((tokens, 131), -1, device="cuda", dtype=torch.int32)
     for row in range(tokens):
-        start = 0 if row < 19 else 19
-        selected = torch.arange(start, row + 1, 2, device="cuda")
+        start = 0 if row < 19 else origin + 19
+        selected = torch.arange(start, row + origin + 1, 2, device="cuda")
         ids[row, : selected.numel()] = selected.to(torch.int32)
     fn = (
         torch.compile(sparse_latent_attention, fullgraph=True)

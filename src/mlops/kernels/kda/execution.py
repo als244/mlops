@@ -6,8 +6,8 @@ See FLA_LICENSE and docs/KERNELS.md.
 
 Numerical kernels come from FLA; the isolated intra-chunk copy explicitly
 accepts an explicit dot-precision choice. No process-wide precision settings or installed files
-are changed. Scope: packed KDA,
-equal query/value head counts, zero initial state, no final-state gradient.
+are changed. Packed KDA uses equal query/value head counts. A chronological shard may
+receive one initial state and one terminal state gradient from its peers.
 """
 
 import torch
@@ -85,6 +85,18 @@ def _intra(q, k, gates, beta, daqk, dakk, dq, dk, dbeta, dg, cumulative, chunks,
     return dq_out, dk_out, dbeta_parts.sum(0).add_(dbeta), dg_out
 
 
+def _wy_input(x):
+    """cuLA compiles compact data operands with 128-byte base alignment.
+
+    A contiguous slice can still start partway through a cache line, e.g.
+    a per-head beta vector on an odd shard. This runs inside the opaque
+    CUDA operator and only examines the address, never the tensor values.
+    """
+    return (
+        x if x.data_ptr() % 128 == 0 else x.clone(memory_format=torch.contiguous_format)
+    )
+
+
 def backward(
     q,
     k,
@@ -101,6 +113,8 @@ def backward(
     ieee=False,
     wy_kernel=None,
     recompute_intra=False,
+    context=None,
+    initial=None,
 ):
     """Return dq, dk, dv, dGate, dBeta, preserving upstream storage dtypes."""
     from fla.ops.kda.chunk_bwd import (
@@ -131,7 +145,8 @@ def backward(
         w, u, qg, kg = recompute_w_u_fwd(
             q=q, k=k, v=v, beta=beta, A=akk, gk=gates, **metadata
         )
-    h, v_new = state_forward(kg, w, u, gates, cumulative, chunks)
+    edge = None if context is None else (context.first, initial)
+    h, v_new = state_forward(kg, w, u, gates, cumulative, chunks, boundary=edge)
     # These tensors span the complete sequence. Drop each private reference
     # after its final consumer so later kernels can reuse its allocation.
     del u
@@ -139,12 +154,20 @@ def backward(
         q=q, k=k, v=v_new, do=dy, A=aqk, scale=scale, chunk_size=64, **metadata
     )
     del aqk
-    dh, dv = state_backward(qg, kg, w, gates, dy, dv, cumulative, chunks, scale)
-    del qg, kg, w
+    edge = None
+    if context is not None:
+        edge = context.last, context.backward(qg, kg, w, gates, dy, dv, scale)
+    dh, dv = state_backward(
+        qg, kg, w, gates, dy, dv, cumulative, chunks, scale, boundary=edge
+    )
+    del qg, kg, w, edge
     wy_layout = {}
     if wy_kernel is None:
         wy_kernel = chunk_kda_bwd_wy_dqkg_fused
         wy_layout["state_v_first"] = False
+    else:
+        q, k, v = _wy_input(q), _wy_input(k), _wy_input(v)
+        beta, dy = _wy_input(beta), _wy_input(dy)
     dq, dk, dv, dbeta, dg, dakk = wy_kernel(
         q=q,
         k=k,
@@ -171,7 +194,7 @@ def backward(
     return dq, dk, dv, dg, dbeta
 
 
-def forward(q, k, v, g, beta, cumulative, chunks, scale, *, ieee=False):
+def forward(q, k, v, g, beta, cumulative, chunks, scale, *, ieee=False, context=None):
     """Packed KDA using FP32 gates and the selected intra-chunk dot precision."""
     from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
     from fla.ops.utils import chunk_local_cumsum
@@ -194,7 +217,11 @@ def forward(q, k, v, g, beta, cumulative, chunks, scale, *, ieee=False):
         ieee=ieee,
         **metadata,
     )
-    h, v_new = state_forward(kg, w, u, gates, cumulative, chunks)
+    edge = None
+    if context is not None:
+        initial = context.forward(kg, w, u, gates)
+        edge = context.first, initial
+    h, v_new = state_forward(kg, w, u, gates, cumulative, chunks, boundary=edge)
     output = chunk_gla_fwd_o_gk(
         q=q,
         v=v_new,
@@ -206,4 +233,6 @@ def forward(q, k, v, g, beta, cumulative, chunks, scale, *, ieee=False):
         state_v_first=False,
         **metadata,
     )
+    if context is not None:
+        return output, gates, aqk, akk, initial
     return output, gates, aqk, akk

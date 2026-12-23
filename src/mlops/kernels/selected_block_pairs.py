@@ -2,7 +2,7 @@
 
 from functools import cache
 
-import torch
+from ._nvrtc import compile_kernel
 
 # One CUDA block owns a query. Each hash bucket holds *one* candidate per
 # half, so repeated starts or collisions can only reduce pairing. The two
@@ -10,7 +10,7 @@ import torch
 _PAIR_AND_COUNT = r"""
 __global__ void pair_selected_blocks(
     const int* starts, int* counts, int* pairs,
-    int first, int tokens, int bins, int window
+    int first, int tokens, int bins, int window, int origin
 ) {
     constexpr int Slots = 513;
     constexpr int Threads = 256;
@@ -29,7 +29,7 @@ __global__ void pair_selected_blocks(
     for (int i = 0; i < 3; ++i) {
         int j = lane + Threads * i;
         int k = j < Slots ? s[j] : -1;
-        start[i] = k <= first + row ? k : -1;
+        start[i] = k <= origin + first + row ? k : -1;
         unsigned bucket = ((unsigned(k) >> 3) * 2654435769u) >> 20;
         index[i] = 2 * bucket + ((unsigned(k) >> 2) & 1);
         if (start[i] >= 0 && !(k & 3)) atomicMax(winners + index[i], j);
@@ -42,25 +42,25 @@ __global__ void pair_selected_blocks(
         if (j >= Slots) break;
         int k = start[i];
         // Negative skips the record. A second slot below Slots is a pair.
-        // All other records retain their original intra-bin shift.
-        int other = k < 0 ? -1 : Slots + (k & 3);
+        // On the eight-row path an unpaired upper half can share the
+        // lower half's reduction. A shifted block crossing the eight-row
+        // boundary keeps its original four-row bin and lane offset.
+        int shift = Coalesce && (k & 7) == 4 ? 4 : k & 3;
+        int other = k < 0 ? -1 : Slots + shift;
         if (k >= 0 && !(k & 3) && winners[index[i]] == j) {
             int candidate = winners[index[i] ^ 1];
             if (candidate >= 0 && s[candidate] == (k ^ 4))
                 other = (k & 4) ? -1 : candidate;
         }
         out[j] = other;
-        if (other >= 0) atomicAdd(counts + 1LL * b * bins + (k >> 2), 1);
+        if (other >= 0) atomicAdd(counts + 1LL * b * bins + ((k - shift) >> 2), 1);
     }
 }
 """
 
 
 @cache
-def pair_kernel(device):
+def pair_kernel(device, *, coalesce=False):
     """Compile on the input device. Older Torch builds retain the unpaired path."""
-    compile_kernel = getattr(torch.cuda, "_compile_kernel", None)
-    if compile_kernel is None:
-        return None
-    with torch.cuda.device(device):
-        return compile_kernel(_PAIR_AND_COUNT, "pair_selected_blocks")
+    source = f"constexpr bool Coalesce = {int(coalesce)};\n" + _PAIR_AND_COUNT
+    return compile_kernel(device, source, "pair_selected_blocks")

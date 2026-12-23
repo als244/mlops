@@ -14,6 +14,7 @@ Use the guides for a task and the references for exact signatures and constraint
 | Use fused CE, SFT, policy or sampled-distillation losses | [Objectives](OBJECTIVES.md) |
 | Configure AdamW, masters or gradient precision | [Optimizers](OPTIMIZERS.md) |
 | Use attention, routing or residual mixing | [Attention guide](ATTENTION.md) |
+| Exchange token rows for complete attention or recurrent heads | [Context parallelism](ATTENTION.md#context-parallelism) |
 | Distribute experts or bound expert workspace | [Expert parallelism](EXPERT_PARALLEL.md), [sequential experts](SEQUENTIAL_MOE.md) |
 | Configure GEMM tuning and caches | [SonicMoE autotuning](sonicmoe-autotuning.md) |
 

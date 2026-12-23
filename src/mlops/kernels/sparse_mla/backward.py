@@ -116,6 +116,7 @@ def bwd(
     indices_dtype=T.int32,
     dtype=T.bfloat16,
     accum_dtype=T.float32,
+    preselected=False,
 ):
     assert is_causal == True, "non-casual is not supported now"
     assert topk % block_size == 0, (
@@ -189,7 +190,8 @@ def bwd(
         acc_dkv_shared = T.alloc_shared([BS // split_store, D], accum_dtype)
         acc_dkv_tail_shared = T.alloc_shared([BS // split_store, D_tail], accum_dtype)
 
-        max_kv_i = s_i
+        # Sharded queries carry global causal indices. Exclude the padded KV row.
+        max_kv_i = S_kv - 2 if preselected else s_i
 
         # TODO: merge the statements when the compiler has better support for non-power-of-2 extents.
         T.copy(Q[by, s_i, bz * block_H : (bz + 1) * block_H, :D], Q_shared[:, :D])

@@ -3,14 +3,16 @@
 import torch
 
 from ...dispatch.costs import flop_formula
+from .context_parallel import query_start
 
 
-def _validate(q, k, v, starts, block_size):
+def _validate(q, k, v, starts, block_size, context):
     if (
         q.ndim != 4
         or k.ndim != 4
         or k.shape != v.shape
-        or q.shape[:2] != k.shape[:2]
+        or q.shape[0] != k.shape[0]
+        or (not context and q.shape[1] != k.shape[1])
         or q.shape[-1] != k.shape[-1]
         or q.shape[2] == 0
         or q.shape[-1] == 0
@@ -42,14 +44,17 @@ def _fwd(
     v: torch.Tensor,
     starts: torch.Tensor,
     block_size: int,
+    context: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from ...kernels.selected_attention import apply
 
-    return apply(q, k, v, starts, block_size)
+    return apply(
+        q, k, v, starts, block_size, origin=query_start(context, q.shape[1], k.shape[1])
+    )
 
 
 @_fwd.register_fake
-def _fwd_fake(q, k, v, starts, block_size):
+def _fwd_fake(q, k, v, starts, block_size, context=""):
     return torch.empty_like(q), q.new_empty(q.shape[:-1], dtype=torch.float32)
 
 
@@ -63,10 +68,21 @@ def _bwd(
     out: torch.Tensor,
     lse: torch.Tensor,
     block_size: int,
+    context: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from ...kernels.selected_attention import apply
 
-    return apply(q, k, v, starts, block_size, grad=grad.contiguous(), out=out, lse=lse)
+    return apply(
+        q,
+        k,
+        v,
+        starts,
+        block_size,
+        grad=grad.contiguous(),
+        out=out,
+        lse=lse,
+        origin=query_start(context, q.shape[1], k.shape[1]),
+    )
 
 
 @torch.library.custom_op("mlops::selected_block_gqa_grouped_bwd", mutates_args=())
@@ -80,13 +96,23 @@ def _grouped_bwd(
     lse: torch.Tensor,
     block_size: int,
     direct_jobs: bool = False,
+    context: str = "",
+    key_ordered: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Device choice belongs inside the op so graph capture can run on a CPU host.
     if torch.cuda.get_device_capability(q.device) not in ((8, 6), (9, 0), (12, 0)):
         from ...kernels.selected_attention import apply
 
         return apply(
-            q, k, v, starts, block_size, grad=grad.contiguous(), out=out, lse=lse
+            q,
+            k,
+            v,
+            starts,
+            block_size,
+            grad=grad.contiguous(),
+            out=out,
+            lse=lse,
+            origin=query_start(context, q.shape[1], k.shape[1]),
         )
     from ...kernels.selected_attention_backward import grouped_backward
 
@@ -100,17 +126,31 @@ def _grouped_bwd(
         grad.contiguous(),
         block_size,
         direct_jobs=direct_jobs,
+        key_ordered=key_ordered,
+        origin=query_start(context, q.shape[1], k.shape[1]),
     )
 
 
 @_grouped_bwd.register_fake
 @_bwd.register_fake
-def _bwd_fake(grad, q, k, v, starts, out, lse, block_size, direct_jobs=False):
+def _bwd_fake(
+    grad,
+    q,
+    k,
+    v,
+    starts,
+    out,
+    lse,
+    block_size,
+    direct_jobs=False,
+    context="",
+    key_ordered=False,
+):
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
 
 def _ctx(ctx, inputs, output):
-    q, k, v, starts, ctx.block_size = inputs
+    q, k, v, starts, ctx.block_size, ctx.context = inputs
     ctx.save_for_backward(q, k, v, starts, *output)
     ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(output[1])
@@ -128,33 +168,51 @@ def _autograd(ctx, grad, _lse):
         and ctx.block_size == 4
     )
     args = grad, q, k, v, starts, out, lse, ctx.block_size
-    derivatives = _grouped_bwd(*args, True) if grouped else _bwd(*args)
-    return (*derivatives, None, None)
+    if grouped:
+        # Large key banks benefit from collecting more contributions per
+        # KV job. Record the workspace choice in the captured graph. Older
+        # graphs omit the argument and retain their original allocation.
+        key_ordered = q.shape[1] >= 32768 and k.shape[1] >= 131072
+        derivatives = _grouped_bwd(*args, True, ctx.context, key_ordered)
+    else:
+        derivatives = _bwd(*args, ctx.context)
+    return (*derivatives, None, None, None)
 
 
 _fwd.register_autograd(_autograd, setup_context=_ctx)
 
 
 @flop_formula(_fwd)
-def _forward_flops(q, k, v, starts, block_size, out_val=None):
+def _forward_flops(q, k, v, starts, block_size, context="", out_val=None):
     return 4 * q.numel() * starts.shape[-1] * block_size
 
 
 @flop_formula(_bwd, _grouped_bwd)
 def _backward_flops(
-    grad, q, k, v, starts, out, lse, block_size, direct_jobs=False, out_val=None
+    grad,
+    q,
+    k,
+    v,
+    starts,
+    out,
+    lse,
+    block_size,
+    direct_jobs=False,
+    context="",
+    key_ordered=False,
+    out_val=None,
 ):
     return 10 * q.numel() * starts.shape[-1] * block_size
 
 
-def selected_block_attention(q, k, v, starts, block_size):
+def selected_block_attention(q, k, v, starts, block_size, *, context=""):
     """Attend to each selected block starting at a physical token index.
 
     Each query sees keys through its own position. A start of -1 denotes an
     unused slot. Block selection owns packed-sequence boundaries. Keys and
     values have one head per query group. Empty selections produce zero.
     """
-    _validate(q, k, v, starts, block_size)
+    _validate(q, k, v, starts, block_size, context)
     if (
         q.is_cuda
         and q.dtype in (torch.bfloat16, torch.float16)
@@ -169,9 +227,12 @@ def selected_block_attention(q, k, v, starts, block_size):
             v.contiguous(),
             starts.contiguous(),
             block_size,
+            context,
         )[0]
     batch, tokens, heads, width = q.shape
-    row = torch.arange(tokens, device=q.device)
+    row = torch.arange(tokens, device=q.device) + query_start(
+        context, tokens, k.shape[1]
+    )
     lane = torch.arange(block_size, device=q.device)
     b = torch.arange(batch, device=q.device)[:, None, None]
     # Bound gather scratch for the eager reference implementation.
@@ -183,7 +244,7 @@ def selected_block_attention(q, k, v, starts, block_size):
         valid = ((group.unsqueeze(-1) >= 0) & (cols <= row[span, None, None])).flatten(
             -2
         )
-        cols = cols.flatten(-2).clamp(0, tokens - 1)
+        cols = cols.flatten(-2).clamp(0, k.shape[1] - 1)
         queries = q[:, span].unflatten(2, (k.shape[2], heads // k.shape[2]))
         logits = torch.einsum("bthnd,btkhd->bthnk", queries, k[b, cols]) * width**-0.5
         valid = valid[:, :, None, None, :]
@@ -200,7 +261,17 @@ def selected_block_attention(q, k, v, starts, block_size):
 
 
 def _select(
-    q, pooled, ends, positions, block_size, budget, *, fused, physical_blocks=False
+    q,
+    pooled,
+    ends,
+    positions,
+    block_size,
+    budget,
+    *,
+    fused,
+    physical_blocks=False,
+    origin=0,
+    wide_scores=False,
 ):
     batch, tokens, _, _ = q.shape
     pools = pooled.shape[1]
@@ -224,10 +295,12 @@ def _select(
             block_size,
             selected,
             physical_blocks=physical_blocks,
+            origin=origin,
+            wide_scores=wide_scores,
         )
     # Bound score and ranking scratch independently of sequence length.
     per_pass = max(1, min(256, (1 << 20) // max(pools, 1)))
-    token = torch.arange(tokens, device=q.device)
+    token = torch.arange(tokens, device=q.device) + origin
     tie = torch.arange(pools - 1, -1, -1, device=q.device, dtype=torch.int64)
     for b in range(batch):
         for first in range(0, tokens, per_pass):
@@ -264,6 +337,8 @@ def select_compressed_blocks(
     block_size: int,
     budget: int,
     physical_blocks: bool = False,
+    context: str = "",
+    wide_scores: bool = False,
 ) -> torch.Tensor:
     """Select scored complete blocks within each packed sequence and its causal tail."""
     if (
@@ -296,12 +371,24 @@ def select_compressed_blocks(
         block_size,
         budget,
         fused=fused,
+        origin=query_start(context, q.shape[1]),
         physical_blocks=physical_blocks,
+        wide_scores=wide_scores,
     )
 
 
 @select_compressed_blocks.register_fake
-def _select_fake(q, pooled, ends, positions, block_size, budget, physical_blocks=False):
+def _select_fake(
+    q,
+    pooled,
+    ends,
+    positions,
+    block_size,
+    budget,
+    physical_blocks=False,
+    context="",
+    wide_scores=False,
+):
     return q.new_empty(
         (*q.shape[:2], min(budget // block_size, pooled.shape[1]) + 1),
         dtype=torch.int32,
@@ -310,7 +397,16 @@ def _select_fake(q, pooled, ends, positions, block_size, budget, physical_blocks
 
 @flop_formula(select_compressed_blocks)
 def _selection_flops(
-    q, pooled, ends, positions, block_size, budget, physical_blocks=False, out_val=None
+    q,
+    pooled,
+    ends,
+    positions,
+    block_size,
+    budget,
+    physical_blocks=False,
+    context="",
+    wide_scores=False,
+    out_val=None,
 ):
     return 2 * q.numel() * pooled.shape[1]
 

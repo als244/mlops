@@ -101,6 +101,7 @@ def pooled_topk(
     boundaries,
     *,
     top_k=2048,
+    context="",
 ):
     """Select causal keys from packed sequences without differentiating selection.
 
@@ -109,11 +110,14 @@ def pooled_topk(
     compilation and CUDA graph replay; callers must supply nondecreasing values
     covering T. Repeated CUDA boundaries reserve empty sequence slots. Payloads
     and CUDA boundaries must share a device. Allocation sizes depend on shapes,
-    not on the CUDA boundary values.
+    not on the CUDA boundary values. With a named context group, Q and head
+    weights cover local rows, while keys, gates and CUDA boundaries cover T.
     """
     if (
         q.ndim != 3
-        or key.shape != (q.shape[0], q.shape[-1])
+        or key.ndim != 2
+        or key.shape[-1] != q.shape[-1]
+        or (not context and key.shape[0] != q.shape[0])
         or gates.shape != key.shape
     ):
         raise ValueError("Expected Q [T,H,D] and key/gates [T,D]")
@@ -143,6 +147,9 @@ def pooled_topk(
         for t in (q, key, gates, head_weights, position_bias)
     ):
         raise ValueError("Indexer payloads must share one CUDA device")
+    if context and not boundaries.is_cuda:
+        raise ValueError("partitioned pooled selection requires CUDA boundaries")
+    options = {"context": context} if context else {}
     implementation = resolve_implementation(
         "pooled_topk",
         q,
@@ -152,6 +159,7 @@ def pooled_topk(
         position_bias,
         boundaries,
         top_k=top_k,
+        **options,
         surface="semantic",
     )
     return implementation.apply(
@@ -162,6 +170,7 @@ def pooled_topk(
         position_bias,
         boundaries,
         top_k=top_k,
+        **options,
     )
 
 

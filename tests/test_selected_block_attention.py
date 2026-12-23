@@ -230,17 +230,23 @@ def test_selection_orders_every_requested_rank(pools, keep, monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("slots", [4, 513])
-def test_grouped_kv_backward_preserves_block_multiplicity_and_packing(slots):
+@pytest.mark.parametrize("origin", [0, 73])
+def test_grouped_kv_backward_preserves_block_multiplicity_and_packing(slots, origin):
+    from mlops.kernels.selected_attention import apply
     from mlops.kernels.selected_attention_backward import grouped_backward
 
     torch.manual_seed(418)
     batch, tokens, heads, groups, width, block = 2, 73, 16, 2, 256, 4
     q, k, v = (
-        torch.randn(batch, tokens, h, width, device="cuda", dtype=torch.bfloat16)
-        for h in (heads, groups, groups)
+        torch.randn(batch, rows, h, width, device="cuda", dtype=torch.bfloat16)
+        for rows, h in (
+            (tokens, heads),
+            (tokens + origin, groups),
+            (tokens + origin, groups),
+        )
     )
-    row = torch.arange(tokens, device="cuda").expand(batch, -1)
-    split = torch.tensor([[27], [34]], device="cuda")
+    row = torch.arange(origin, tokens + origin, device="cuda").expand(batch, -1)
+    split = origin + torch.tensor([[27], [34]], device="cuda")
     begin = torch.where(row < split, 0, split)
     starts = torch.stack((begin, row - (row - begin) % block, begin, row + 1), -1).int()
     if slots == 513:
@@ -251,12 +257,14 @@ def test_grouped_kv_backward_preserves_block_multiplicity_and_packing(slots):
         starts[..., 511] = begin
     starts[:, ::11] = -1
     grad = torch.randn_like(q)
-    actual, lse = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, block)
-    derivatives = grouped_backward(q, k, v, starts, actual, lse, grad, block)
+    actual, lse = apply(q, k, v, starts, block, origin=origin)
+    derivatives = grouped_backward(
+        q, k, v, starts, actual, lse, grad, block, origin=origin
+    )
 
     # Repeated or overlapping blocks put a key into the softmax more than once.
     # Log multiplicity reproduces that distribution using independent dense SDPA.
-    keys = torch.arange(tokens, device="cuda")
+    keys = torch.arange(tokens + origin, device="cuda")
     copies = (
         (starts[..., None] >= 0)
         & (starts[..., None] <= keys)
@@ -277,6 +285,64 @@ def test_grouped_kv_backward_preserves_block_multiplicity_and_packing(slots):
         relative = (got.float() - want).norm() / want.norm()
         assert relative < 0.008
         torch.testing.assert_close(got.float(), want, atol=0.08, rtol=0.04)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_first_pair_kernel_load_on_a_fresh_worker():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mlops.kernels.selected_block_pairs import pair_kernel
+
+    if not hasattr(torch.cuda, "_compile_kernel"):
+        pytest.skip("runtime CUDA compilation unavailable")
+    device = torch.device("cuda", 0)
+    torch.cuda.init()
+    # Bypass the module cache, as on the first call from autograd.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        kernel = worker.submit(pair_kernel.__wrapped__, device).result()
+    assert kernel is not None
+
+
+@pytest.mark.parametrize(
+    "rows,keys,ordered,wide",
+    [
+        (65536, 65536, False, False),
+        (131072, 131072, True, False),
+        (16384, 131072, False, False),
+        (32768, 262144, True, False),
+        (131072, 1048576, True, True),
+    ],
+)
+def test_selected_attention_workspace_in_captured_graph(rows, keys, ordered, wide):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    context = "cp" if rows != keys else ""
+
+    def run(q, k, v, iq, pooled, ends, positions):
+        starts = select_compressed_blocks(
+            iq, pooled, ends, positions, 4, 2048, physical_blocks=True, context=context
+        )
+        out, _ = torch.ops.mlops.selected_block_gqa_fwd(q, k, v, starts, 4, context)
+        return torch.autograd.grad(out, (q, k, v), torch.empty_like(q))
+
+    def tensor(*shape, grad=False, dtype=torch.bfloat16):
+        return torch.empty(1, *shape, device="meta", dtype=dtype, requires_grad=grad)
+
+    graph = make_fx(run)(
+        tensor(rows, 16, 256, grad=True),
+        tensor(keys, 2, 256, grad=True),
+        tensor(keys, 2, 256, grad=True),
+        tensor(rows, 4, 128),
+        tensor(keys // 4, 128),
+        tensor(keys // 4, dtype=torch.int64),
+        tensor(rows, dtype=torch.int64),
+    )
+    calls = {node.target: node.args for node in graph.graph.nodes}
+    selector = calls[torch.ops.mlops.select_compressed_blocks.default]
+    backward = calls[torch.ops.mlops.selected_block_gqa_grouped_bwd.default]
+    # Dispatcher omits trailing defaults in archived and short-context graphs.
+    assert (selector[8] if len(selector) > 8 else False) is wide
+    assert (backward[10] if len(backward) > 10 else False) is ordered
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -367,8 +433,15 @@ def test_query_pairs_preserve_all_slots_including_collisions_and_duplicates():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("tokens", "grad_offset"),
-    [(4097, 0), (4097, 1), (8193, 0), (8193, 1)],
-    ids=["aligned", "unaligned", "packed", "unaligned-long"],
+    [(4097, 0), (4097, 1), (8193, 0), (8193, 1), (12289, 0), (12289, 1)],
+    ids=[
+        "aligned",
+        "unaligned",
+        "packed",
+        "unaligned-long",
+        "ordered",
+        "ordered-unaligned",
+    ],
 )
 def test_paired_backward_against_explicit_pytorch_attention(
     monkeypatch, tokens, grad_offset
@@ -382,10 +455,12 @@ def test_paired_backward_against_explicit_pytorch_attention(
         pytest.skip("runtime CUDA compilation unavailable")
     # Force the Hopper specialization only where bulk reductions are legal.
     capability = torch.cuda.get_device_capability()
+    ordered = tokens == 12289
+    window = 4096 if ordered and capability >= (9, 0) else 2048
     if capability >= (9, 0):
         monkeypatch.setattr(backward, "_HOPPER", capability)
-        pack = Mock(wraps=selected_kv_hopper.pack_kernel(device))
-        monkeypatch.setattr(selected_kv_hopper, "pack_kernel", lambda _: pack)
+        pack = Mock(wraps=selected_kv_hopper.pack_kernel(device, window=window))
+        monkeypatch.setattr(selected_kv_hopper, "pack_kernel", lambda _, **kw: pack)
     torch.manual_seed(532)
     # At 8193 tokens, two windows pack into the dQ tail, two overlap
     # it, and one is partial. Batch 1 checks the noncompact scratch stride.
@@ -420,18 +495,24 @@ def test_paired_backward_against_explicit_pytorch_attention(
             allocations.append(result.numel())
         return result
 
+    original = starts.clone()
     with monkeypatch.context() as scoped:
         scoped.setattr(torch, "empty", record_empty)
-        actual = backward.grouped_backward(q, k, v, starts, out, lse, grad, 4)
-    job_capacity = (tokens + 3) // 4 + 2048 * 513 // 64
+        actual = backward.grouped_backward(
+            q, k, v, starts, out, lse, grad, 4, key_ordered=ordered
+        )
+    assert torch.equal(starts, original)
+    job_capacity = (tokens + 3) // 4 + window * 513 // 64
     assert batch * job_capacity in allocations
 
     if capability >= (9, 0):
         calls = [call.kwargs["args"] for call in pack.call_args_list]
-        expected_windows = [0, 2048] if tokens == 8193 and not grad_offset else []
+        expected_windows = (
+            list(range(0, tokens - 3 * window + 1, window)) if not grad_offset else []
+        )
         assert [first for _, _, _, first, _ in calls] == expected_windows
         for _, _, scratch, _, _ in calls:
-            assert scratch.data_ptr() == actual[0][:, -4096:].data_ptr()
+            assert scratch.data_ptr() == actual[0][:, -2 * window :].data_ptr()
             assert scratch.stride(0) == actual[0].stride(0)
 
     # Explicitly gather all four keys of every selected slot, including
@@ -452,7 +533,27 @@ def test_paired_backward_against_explicit_pytorch_attention(
     grads = torch.autograd.grad(expected, (x, a, b), grad.float())
     for got, want in zip((out, *actual), (expected, *grads), strict=True):
         assert (got.float() - want).norm() / want.norm() < 0.008
+    for got, want in ((out, expected), (actual[0], grads[0])):
         torch.testing.assert_close(got.float(), want, atol=0.08, rtol=0.04)
+
+    # Thousands of query contributions can cancel in a single dK or dV.
+    # For the elementwise check, reproduce the two BF16 GEMM operands in
+    # PyTorch and sum by key. The norm checks above still use FP32 autograd.
+    with torch.no_grad():
+        dy = grad.float().unflatten(2, (2, 8))
+        prob = torch.exp(scores - lse.view(batch, tokens, 2, 8, 1)).masked_fill(
+            ~mask, 0
+        )
+        dp = torch.einsum("btghd,btkgd->btghk", dy, b[index])
+        delta = (out.float() * grad.float()).sum(-1).view(batch, tokens, 2, 8, 1)
+        ds = prob * (dp - delta) / 16
+        for got, weights, src in (
+            (actual[1], ds, x.unflatten(2, (2, 8))),
+            (actual[2], prob, dy),
+        ):
+            terms = torch.einsum("btghk,btghd->btkgd", weights.to(q.dtype).float(), src)
+            want = torch.zeros_like(a).index_put_(index, terms, accumulate=True)
+            torch.testing.assert_close(got.float(), want, atol=0.08, rtol=0.04)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -473,7 +574,7 @@ def test_adjacent_blocks_pair_once_and_keep_unaligned_starts_and_duplicates():
     kernel(
         grid=(2, 2, 1),
         block=(256, 1, 1),
-        args=[starts, counts, pairs, 19, 21, 6, 5],
+        args=[starts, counts, pairs, 19, 21, 6, 5, 0],
     )
     assert counts.tolist() == [[4, 1, 0, 0, 0, 0], [0, 0, 1, 1, 0, 0]]
     assert pairs[0, 0, :6].tolist() == [513, 513, 513, -1, 516, -1]
@@ -502,7 +603,7 @@ def test_colliding_candidates_cannot_pair_unrelated_keys():
     kernel(
         grid=(1, 1, 1),
         block=(256, 1, 1),
-        args=[starts, counts, pairs, tokens - 1, tokens, bins, 1],
+        args=[starts, counts, pairs, tokens - 1, tokens, bins, 1, 0],
     )
     assert counts.sum().item() == 4
     assert pairs[0, 0, :4].tolist() == [513] * 4

@@ -67,8 +67,11 @@ each score. `rank_physical_blocks` counts the score distribution for each
 row and sorts up to 1,024 candidates in shared memory. When the cutoff bin
 contains too many candidates, byte-wise radix selection finds the exact
 last winning key, including its column tie breaker. No global shortlist
-is needed. The FP32 score buffer takes 64 MiB at 64K, 128 MiB at 128K
-and up to 256 MiB on SM90 or 128 MiB elsewhere at longer lengths.
+is needed. The FP32 score buffer takes 64 MiB at 64K and 128 MiB at 128K.
+At longer lengths the limit is 128 MiB on SM86 and SM120, and 256 MiB
+on SM90. On SM90 with context parallelism and more than 65,536 pooled
+keys, the limit rises to 512 MiB. At 1M tokens this lets each launch
+rank 512 local queries against the global key bank.
 
 The specialized ranker uses PyTorch's NVRTC kernel loader and CUB headers
 from the CUDA toolkit. Keep the toolkit available to both measurement and
@@ -98,20 +101,28 @@ can also retain the attended values to eliminate forward replay.
 
 On SM86, SM90 and SM120, long BF16 inputs with 16 query heads, two KV heads,
 head width 256, four-token blocks and 513 selection slots use grouped backward
-from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
+from 4,096 local queries. The usual window contains up to 2,048 queries.
+On SM90, with at least 32,768 local queries, at least 131,072 global keys,
+contiguous queries, contiguous INT32 starts and 32-bit query offsets,
+backward uses 4,096 queries per window.
 
-1. For contiguous INT32 starts, `pair_selected_blocks` finds pairs of blocks
+1. In a wide window with query pairing, `_order_selected_keys` sorts a
+   temporary copy of each row's starts by physical address to improve
+   locality. The saved starts and the forward computation keep score order.
+   For contiguous INT32 starts, `pair_selected_blocks` finds pairs of blocks
    starting at `8i` and `8i + 4` in the same query. The selected slots can
    be far apart in score order. A shared-memory hash proposes candidates.
    Only reciprocal matches with the exact starts form a pair. Collisions,
    extra occurrences of repeated starts and shifted blocks remain separate.
+   In wide windows, an unpaired upper half at `8i + 4` can contribute to
+   lanes 4–7 of the same reduction as other queries' lower halves at `8i`.
    This step uses runtime CUDA compilation when available.
 2. `_selected_gqa_backward_group_starts` indexes the records by physical
    block. Each record encodes the query and either two selection slots or
    one slot with its offset inside the block. The first member of each
    reduction job records the block number for direct lookup.
 3. `_selected_gqa_backward_queries` computes dQ and packs the rounded
-   probabilities and score gradients in the original selection slots. On
+   probabilities and score gradients in the window's slot order. On
    SM86 and SM120, transposed products put eight query heads on the
    eight-wide side of the tensor-core instruction. On SM90, when block
    pairing is available and the per-sequence query offsets fit in INT32,
@@ -136,19 +147,26 @@ from 4,096 tokens per sequence. Each window contains at most 2,048 queries.
    64 records and scalar atomic adds. Different job sizes can change the
    order of FP32 accumulation.
 
-Per batch element, a full window's coefficient tile occupies 256.5 MiB and
-its membership list occupies about 4 MiB. At 256K the direct job map
-reserves 320.125 KiB, enough for 64-record jobs. The 128-record path uses
+Per batch element, the two window sizes use the following scratch for
+256K keys.
+
+| Local queries per window | Coefficients | Membership | Direct job map | Borrowed dQ for pairs | Borrowed dQ for packing |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 256.5 MiB | 4.01 MiB | 320.125 KiB | 8.25 MiB | 32 MiB |
+| 4,096 | 513 MiB | 8.02 MiB | 384.25 KiB | 16.5 MiB | 64 MiB |
+
+The job map reserves space for 64-record jobs. The 128-record path uses
 a shorter prefix of the same allocation. Keeping the capacity fixed lets
 existing plans handle both aligned and unaligned inputs.
-These buffers are reused across windows. Pair tags occupy the start of the
-coefficient tile until scatter completes, so pairing adds no global workspace.
+These buffers are reused across windows. Pair tags and temporary key order
+occupy the coefficient tile before the query pass fills it. The wide path
+releases the tile before casting the accumulated dK and dV to BF16.
 
 The SM90 query pairs use two aligned arrays of 1,056 INT32 words per pair,
-including original slot indices and the union length. A full window borrows
-8.25 MiB from the last 1,056 unwritten dQ rows. After dQ consumes the pair
-metadata, packing Q and dO can reuse that storage as part of the last 4,096
-dQ rows (32 MiB per batch element). Each optimization checks separately
+including slot indices and the union length. The pair metadata borrows the
+last 1,056 or 2,112 unwritten dQ rows. After dQ consumes the metadata,
+packing Q and dO can reuse that storage in the last two windows' worth of
+dQ rows. Each optimization checks separately
 that its scratch rows lie entirely after the current window. As the window
 reaches those rows, backward uses the single-query product or transposes
 the original inputs in registers, as appropriate. The final windows write

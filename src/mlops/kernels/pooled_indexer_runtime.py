@@ -69,11 +69,13 @@ def _causal_row(output, start, position, WIDTH: tl.constexpr, BLOCK: tl.constexp
 
 
 @triton.jit
-def _causal_packed(output, boundaries, BOUNDARIES: tl.constexpr, WIDTH: tl.constexpr):
+def _causal_packed(
+    output, boundaries, origin, BOUNDARIES: tl.constexpr, WIDTH: tl.constexpr
+):
     row = tl.program_id(0)
-    sequence = _interval(boundaries, row, BOUNDARIES)
+    sequence = _interval(boundaries, origin + row, BOUNDARIES)
     start = tl.load(boundaries + sequence)
-    _causal_row(output + row.to(tl.int64) * WIDTH, start, row, WIDTH, 256)
+    _causal_row(output + row.to(tl.int64) * WIDTH, start, origin + row, WIDTH, 256)
 
 
 @triton.jit
@@ -151,7 +153,9 @@ def _wide_selection(scores, result, boundaries, offsets, first, pool, top_k):
     result.copy_(torch.where((stop - start <= top_k)[:, None], causal, result))
 
 
-def pooled_topk(q, key, gates, head_weights, position_bias, boundaries, top_k):
+def pooled_topk(
+    q, key, gates, head_weights, position_bias, boundaries, top_k, *, origin=0
+):
     tokens, heads, width = q.shape
     pool = position_bias.shape[0]
     result = torch.full(
@@ -160,16 +164,17 @@ def pooled_topk(q, key, gates, head_weights, position_bias, boundaries, top_k):
     if not tokens:
         return result
     boundaries = boundaries.contiguous()
-    if tokens <= top_k:
+    if key.shape[0] <= top_k:
         _causal_packed[(tokens,)](
             result,
             boundaries,
+            origin,
             BOUNDARIES=boundaries.numel(),
             WIDTH=result.shape[1],
         )
         return result
     offsets = F.pad(((boundaries[1:] - boundaries[:-1]) // pool).cumsum(0), (1, 0))
-    n_pools = tokens // pool
+    n_pools = key.shape[0] // pool
     half = (torch.bfloat16, torch.float16)
     dtype = q.dtype if q.dtype == key.dtype and q.dtype in half else torch.float32
     queries = q if q.dtype == dtype and q.stride(-1) == 1 else q.to(dtype).contiguous()
@@ -219,7 +224,7 @@ def pooled_topk(q, key, gates, head_weights, position_bias, boundaries, top_k):
             scores,
             rows,
             n_pools,
-            first,
+            first + origin,
             queries.stride(0),
             queries.stride(1),
             head_weights.stride(0),
@@ -247,7 +252,7 @@ def pooled_topk(q, key, gates, head_weights, position_bias, boundaries, top_k):
                 boundaries,
                 offsets,
                 n_pools,
-                first,
+                first + origin,
                 result.stride(0),
                 TOP_K=top_k,
                 POOL=pool,
@@ -259,6 +264,12 @@ def pooled_topk(q, key, gates, head_weights, position_bias, boundaries, top_k):
             )
         else:
             _wide_selection(
-                scores, result[first:last], boundaries, offsets, first, pool, top_k
+                scores,
+                result[first:last],
+                boundaries,
+                offsets,
+                first + origin,
+                pool,
+                top_k,
             )
     return result

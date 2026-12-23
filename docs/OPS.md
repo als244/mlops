@@ -788,6 +788,11 @@ query = partial_rope(
 
 ## Dense and latent attention
 
+For queries, keys and values split across workers by token row, see
+[`mlops.context_parallel.context_attention`](ATTENTION.md#context-parallelism).
+That function exchanges heads and calls `flash_attention` with the global
+document offsets.
+
 ### `interleaved_rope_tables`
 
 ```python
@@ -1268,7 +1273,8 @@ output = dsa_attention(query, key, value, indices, lengths)
 ### `sparse_latent_attention`
 
 `sparse_latent_attention(q, kv, indices, *, scale)` accepts BF16
-`q[T,H,L]` and one shared `kv[T,L]` bank. It returns `[T,H,L]`.
+`q[T,H,L]` and one shared `kv[S,L]` bank. It returns `[T,H,L]`. With sharded queries,
+`S` covers the whole pack and the indices refer to that bank.
 `indices[T,K]` contains unique causal key indices per sequence, with -1 padding;
 each query needs at least one key. H must be divisible by 16 and L one of
 64/128/256/512. `scale` is explicit. Backward returns dQ and the combined dKV.
@@ -1280,7 +1286,7 @@ call uses `builtin.sparse_latent_attention.tilelang`, whose backward
 accumulates dKV with FP32 atomics; neither guarantees bitwise deterministic
 gradients.
 
-Optional `q_rope[T,H,64]` and `k_rope[T,64]` must be supplied together, in the
+Optional `q_rope[T,H,64]` and `k_rope[S,64]` must be supplied together, in the
 same BF16 dtype/device. Their already-rotated dot product contributes to the
 score, while values/output remain latent-width. This selects
 `builtin.sparse_latent_attention.rope.hopper` under the same conditions, else
@@ -1291,11 +1297,12 @@ query/key scale.
 ### `pooled_topk`
 
 `pooled_topk(q, key, gates, head_weights, position_bias, boundaries, *,
-top_k=2048)` selects pooled causal keys.
+top_k=2048, context="")` selects pooled causal keys.
 CUDA inputs are `q[T,H,D]`, `key[T,D]`, `gates[T,D]`,
 `head_weights[T,H]`, and `position_bias[pool_size,D]`.
-`boundaries` is an integer CPU tensor with sequence boundaries, passed as runtime
-data. Output is INT32 `[T,top_k+pool_size-1]`, padded with -1.
+`boundaries` holds integer prefix sums on CPU or on the input CUDA device.
+With a named `context` group, queries and head weights cover the local rows,
+while keys, gates and CUDA boundaries cover the entire pack. Output is INT32 `[T,top_k+pool_size-1]`, padded with -1.
 Selection is non-differentiable; short sequences select all causal keys without
 scoring. On SM90, `cudnn.pooled_topk.sm90` is preferred for BF16 Q/K, D=128
 and H=16/32/64 with supported pool/top-k geometry. It preserves FP32 head
@@ -2363,16 +2370,18 @@ as the gain. Forward and backward use the same `eps`.
 
 ### `select_compressed_blocks`
 
-`select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False)`
-scores pooled keys against the index queries. Physical block ends and
+`select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False, context="")`
+scores pooled keys against the index queries. With a named `context` group,
+the queries are local and the physical block numbers span the full pack. Physical block ends and
 document-relative positions enforce causality across packed documents.
 The result contains the selected block starts and a final causal tail.
 [Selection shapes and tie handling](ATTENTION.md#compressed-blocks-and-grouped-query-attention)
 
 ### `selected_block_attention`
 
-`selected_block_attention(q, k, v, starts, block_size)` evaluates causal
-grouped-query attention over the supplied blocks. The output has the shape
+`selected_block_attention(q, k, v, starts, block_size, *, context="")` evaluates causal
+grouped-query attention over the supplied blocks. A named `context` group maps
+local query rows to their positions in the full key and value banks. The output has the shape
 and dtype of `q`. Backward uses the saved selection and log-sum-exp to
 differentiate the query, key and value tensors.
 [Selected attention](ATTENTION.md#compressed-blocks-and-grouped-query-attention)

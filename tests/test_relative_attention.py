@@ -258,3 +258,50 @@ def test_projected_head_chunks_match_full_profile(window, train_projection, devi
             rtol=0.012 if dtype == torch.bfloat16 else 1e-4,
             atol=0.002 if dtype == torch.bfloat16 else 1e-5,
         )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("window", [4, 64, 129])
+def test_window_prefix_has_no_query_or_sink_history(device, window):
+    torch.manual_seed(73)
+    rows = 97
+    offset = window - 1
+    total = rows + offset
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+
+    def data(h, d):
+        return torch.randn(
+            1, h, total, d, device=device, dtype=dtype, requires_grad=True
+        )
+
+    tensors = (data(4, 32), data(2, 32), data(2, 32), data(4, window), data(4, 1))
+    positions = torch.arange(total, device=device).view(1, -1)
+    positions[:, offset + 21 :] -= offset + 21
+    reference = dense_relative_attention(*tensors, positions, window)[:, :, offset:]
+    q, k, v, profile, sink = tensors
+    actual = relative_gqa_fused(
+        q[:, :, offset:],
+        k,
+        v,
+        profile[:, :, offset:],
+        sink[:, :, offset:],
+        positions[:, offset:],
+        window,
+    )
+    grad = torch.randn_like(actual)
+    expected = torch.autograd.grad(reference, tensors, grad)
+    result = torch.autograd.grad(actual, tensors, grad)
+    eps = 0.03 if device == "cuda" else 1e-5
+    for a, b in zip((actual, *result), (reference, *expected), strict=True):
+        torch.testing.assert_close(a, b, atol=eps, rtol=eps)

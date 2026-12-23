@@ -12,6 +12,7 @@ walkthrough, or use this table to find signatures, shapes and supported options.
 | `mlops.objectives` | Summed masked/weighted CE and clipped-policy formulas on target logprobs | [Objectives](OBJECTIVES.md) |
 | `mlops.lora` | `LoRAConfig`, `LoRALinear`, `LoRAHead`, `apply_lora`, `parameter_report` | [LoRA](LORA.md) |
 | `mlops.expert_parallel` | Quack/Transformer Engine MoE and LoRA layers | [Expert parallelism](EXPERT_PARALLEL.md) |
+| `mlops.context_parallel` | Packed attention, head and row exchanges, window history and detached statistics | [Context parallelism](ATTENTION.md#context-parallelism) |
 | `mlops.sequential_moe` | Bounded per-expert execution and LoRA | [Sequential experts](SEQUENTIAL_MOE.md) |
 | `mlops.operator_metadata` | Axis, reduction, gradient, layout and preparation descriptions | [Compiler metadata](COMPILER_METADATA.md) |
 | `mlops.quack_runtime` | Tuning choices and prepared-object ownership | [Tuning](sonicmoe-autotuning.md), [preparation](PREPARED_KERNELS.md) |

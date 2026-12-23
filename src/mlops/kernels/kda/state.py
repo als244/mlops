@@ -7,7 +7,8 @@ See FLA_LICENSE. The numerical kernels are imported, not copied.
 The upstream convenience functions cache tensor arguments by identity. Tensor
 identity does not imply immutable contents when an execution engine reuses
 storage. Compute the small offset array for each call and retain no tensors.
-Scope: packed KDA, chunk size 64, key-first layout, zero initial state.
+Scope: packed KDA, chunk size 64, key-first layout. At most one document
+continues from the preceding shard and one continues into the following shard.
 """
 
 import torch
@@ -44,7 +45,28 @@ def _offsets(cumulative):
     return offsets
 
 
-def forward(k, w, u, gates, cumulative, chunks):
+def _ranges(cumulative, offsets, boundary, *, reverse):
+    """Apply the one incoming state only to the continuing document.
+
+    The FLA kernels index state by sequence slot. Launch the edge interval
+    separately so empty slots and short documents never require a dense
+    [sequence capacity, heads, K, V] state tensor. Both launches use the
+    original chunk storage. Empty intervals have no chunks to read or write.
+    """
+    if boundary is None:
+        return ((cumulative, offsets, None),)
+    interval, state = boundary
+    if reverse:
+        remaining = cumulative.clamp_max(interval[:1])
+        count = (interval[1:] - interval[:1] + 63) // 64
+        base = offsets[-1:] - count
+    else:
+        remaining = cumulative.clamp_min(interval[1:])
+        base = offsets[:1]
+    return ((interval, base, state), (remaining, offsets, None))
+
+
+def forward(k, w, u, gates, cumulative, chunks, *, boundary=None):
     from fla.ops.common.chunk_delta_h import (
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
     )
@@ -55,33 +77,35 @@ def forward(k, w, u, gates, cumulative, chunks):
     h = k.new_empty(batch, len(chunks), value_heads, width, value_width)
     v_new = torch.empty_like(u)
 
-    def grid(meta):
-        return triton.cdiv(value_width, meta["BV"]), (len(cumulative) - 1) * value_heads
+    for bounds, base, edge in _ranges(cumulative, offsets, boundary, reverse=False):
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
-        k=k,
-        v=u,
-        w=w,
-        v_new=v_new,
-        g=None,
-        gk=gates,
-        h=h,
-        h0=None,
-        ht=None,
-        cu_seqlens=cumulative,
-        chunk_offsets=offsets,
-        T=tokens,
-        H=heads,
-        HV=value_heads,
-        K=width,
-        V=value_width,
-        BT=64,
-        STATE_V_FIRST=False,
-    )
+        def grid(meta, bounds=bounds):
+            return triton.cdiv(value_width, meta["BV"]), (len(bounds) - 1) * value_heads
+
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+            k=k,
+            v=u,
+            w=w,
+            v_new=v_new,
+            g=None,
+            gk=gates,
+            h=h,
+            h0=edge,
+            ht=None,
+            cu_seqlens=bounds,
+            chunk_offsets=base,
+            T=tokens,
+            H=heads,
+            HV=value_heads,
+            K=width,
+            V=value_width,
+            BT=64,
+            STATE_V_FIRST=False,
+        )
     return h, v_new
 
 
-def backward(q, k, w, gates, dy, dv, cumulative, chunks, scale):
+def backward(q, k, w, gates, dy, dv, cumulative, chunks, scale, *, boundary=None):
     from fla.ops.common.chunk_delta_h import (
         chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64,
     )
@@ -92,30 +116,32 @@ def backward(q, k, w, gates, dy, dv, cumulative, chunks, scale):
     dh = q.new_empty(batch, len(chunks), value_heads, width, value_width)
     dv_new = torch.empty_like(dv)
 
-    def grid(meta):
-        return triton.cdiv(value_width, meta["BV"]), (len(cumulative) - 1) * value_heads
+    for bounds, base, edge in _ranges(cumulative, offsets, boundary, reverse=True):
 
-    chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64[grid](
-        q=q,
-        k=k,
-        w=w,
-        g=None,
-        gk=gates,
-        dht=None,
-        dh0=None,
-        do=dy,
-        dh=dh,
-        dv=dv,
-        dv2=dv_new,
-        cu_seqlens=cumulative,
-        chunk_offsets=offsets,
-        scale=scale,
-        T=tokens,
-        H=heads,
-        HV=value_heads,
-        K=width,
-        V=value_width,
-        BT=64,
-        STATE_V_FIRST=False,
-    )
+        def grid(meta, bounds=bounds):
+            return triton.cdiv(value_width, meta["BV"]), (len(bounds) - 1) * value_heads
+
+        chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64[grid](
+            q=q,
+            k=k,
+            w=w,
+            g=None,
+            gk=gates,
+            dht=edge,
+            dh0=None,
+            do=dy,
+            dh=dh,
+            dv=dv,
+            dv2=dv_new,
+            cu_seqlens=bounds,
+            chunk_offsets=base,
+            scale=scale,
+            T=tokens,
+            H=heads,
+            HV=value_heads,
+            K=width,
+            V=value_width,
+            BT=64,
+            STATE_V_FIRST=False,
+        )
     return dh, dv_new

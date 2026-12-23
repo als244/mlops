@@ -2,7 +2,7 @@
 
 from functools import cache
 
-import torch
+from ._nvrtc import compile_kernel
 
 # Two arrays per query pair. A union has at most 2 x 513 starts. Store the
 # length in the padding after the starts, and align the slot array to 128 B.
@@ -87,8 +87,4 @@ __global__ void pair_selected_queries(
 
 @cache
 def query_pair_kernel(device):
-    compile_kernel = getattr(torch.cuda, "_compile_kernel", None)
-    if compile_kernel is None:
-        return None
-    with torch.cuda.device(device):
-        return compile_kernel(_QUERY_PAIRS, "pair_selected_queries")
+    return compile_kernel(device, _QUERY_PAIRS, "pair_selected_queries")

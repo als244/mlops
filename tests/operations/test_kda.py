@@ -137,3 +137,114 @@ def test_kda_offsets_read_current_metadata(dtype, entries):
             rtol=0,
             atol=0,
         )
+
+
+def test_wy_inputs_only_copy_misaligned_views():
+    from mlops.kernels.kda.execution import _wy_input
+
+    data = torch.arange(512).bfloat16()
+    start = (-data.data_ptr() % 128) // data.element_size()
+    aligned = data.narrow(0, start, 260).view(130, 2)
+    assert _wy_input(aligned) is aligned
+    odd_shard = aligned[65:]
+    assert odd_shard.is_contiguous() and odd_shard.data_ptr() % 128
+    prepared = _wy_input(odd_shard)
+    torch.testing.assert_close(prepared, odd_shard)
+
+
+def _check_context_state(rank, size):
+    """Compare continuation gradients with the token-by-token FP32 recurrence."""
+    import torch.distributed as dist
+
+    from mlops import prepare_packed_sequence_metadata
+    from mlops.context_parallel import _recurrent_shard, context_kda
+
+    rows = 65
+    tokens = size * rows
+    # Slow decay makes missing state or a missing reverse contribution visible.
+    stream = torch.Generator(device="cuda").manual_seed(417)
+    shape = (tokens, 2, 128)
+
+    def random():
+        return torch.randn(shape, device="cuda", generator=stream)
+
+    full = [
+        torch.nn.functional.normalize(random(), dim=-1).bfloat16(),
+        torch.nn.functional.normalize(random(), dim=-1).bfloat16(),
+        random().bfloat16(),
+        (-0.001 - random().abs() * 0.002),
+        torch.rand(shape[:2], device="cuda", generator=stream).bfloat16(),
+    ]
+    ref = [x.requires_grad_() for x in full]
+    local = [x.chunk(size)[rank].detach().requires_grad_() for x in full]
+    dy = random().bfloat16()
+    # The first document's only supervision may be on a remote rank.
+    dy[:rows].zero_()
+    owner = torch.tensor([rank], device="cuda")
+    boundaries = torch.empty(6, dtype=torch.int32, device="cuda")
+    for lengths in (
+        (tokens,),
+        (rows, 0, tokens - rows),
+        (rows - 1, 2, tokens - rows - 1),
+        (3, 0, tokens - 4, 1),
+    ):
+        boundaries.copy_(
+            torch.tensor(
+                [0, *lengths, *([0] * (5 - len(lengths)))], device="cuda"
+            ).cumsum(0)
+        )
+        bounds, edges, _ = _recurrent_shard(boundaries, rows, owner)
+        cu, chunks = prepare_packed_sequence_metadata(bounds.diff(), local[0][:, 0, 0])
+        out = context_kda(*local, cu, chunks, edges, size=size, name="kda")
+        got = torch.autograd.grad(out, local, dy.chunk(size)[rank])
+        truth = recurrence(*ref, lengths)
+        expected = torch.autograd.grad(truth, ref, dy)
+        metrics = []
+        for a, b in zip((out, *got), (truth, *expected), strict=True):
+            target = b.chunk(size)[rank].float()
+            metrics.append(
+                torch.stack(
+                    ((a.float() - target).square().sum(), target.square().sum())
+                )
+            )
+        sums = torch.stack(metrics).detach()
+        dist.all_reduce(sums)
+        errors = (sums[:, 0] / sums[:, 1].clamp_min(1e-16)).sqrt()
+        if rank == 0:
+            print(
+                "KDA CP output/dQ/dK/dV/dGate/dBeta",
+                size,
+                lengths,
+                errors.tolist(),
+                flush=True,
+            )
+        assert errors.max().item() < 0.02, (lengths, errors)
+
+
+def _state_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from mlops.context_parallel import ContextGroup
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=240),
+    )
+    # On a worker error let spawn propagate it and stop the peer. Waiting
+    # for communicator teardown can hide an exception behind a pending sum.
+    with ContextGroup("kda", dist.group.WORLD):
+        _check_context_state(rank, 2)
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_context_kda_matches_recurrence(tmp_path):
+    torch.multiprocessing.spawn(
+        _state_worker, args=((tmp_path / "context").as_uri(),), nprocs=2
+    )

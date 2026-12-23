@@ -8,6 +8,7 @@ task scheduling.
 ## Contents
 
 - [Installation and usage](#installation-and-usage)
+- [Context parallelism](#context-parallelism)
 - [Routing and expert activation](#routing-and-expert-activation)
 - [Hyper-connections](#hyper-connections)
 - [KDA](#kda)
@@ -68,6 +69,127 @@ ordinary differentiable PyTorch operations.
 
 See [OPS.md](OPS.md) for signatures and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the separation between semantic functions, registrations and kernels.
+
+## Context parallelism
+
+`mlops.context_parallel` exchanges rows for heads on an ordered process group.
+The caller creates and destroys the group. Register it once per worker before
+running the graph and keep the binding live through backward.
+
+```python
+from mlops.context_parallel import ContextGroup, context_attention
+
+with ContextGroup("context", group):
+    out = context_attention(
+        q, k, v, cu_seqlens, max_seqlen, size=group.size(), name="context"
+    )
+    out.backward(local_grad)
+```
+
+Each peer owns the same number of consecutive rows. Group order must agree
+with row order. For `P` workers and `T` total rows, rank `r` owns rows
+`[r * T / P, (r + 1) * T / P)`. Use a stable group name for graph capture.
+The runtime binding must exist on every worker through the last replay.
+
+| Argument | Meaning |
+| --- | --- |
+| `q` | Local queries of shape `[T/P, Hq, D]` |
+| `k`, `v` | Local keys and values of shape `[T/P, Hkv, D]` |
+| `cu_seqlens` | The same device int32 cumulative offsets from 0 through `T` on every worker |
+| `max_seqlen` | Upper bound on the longest whole document |
+| `size`, `name` | Worker count and registered group name. Size one calls local attention directly. |
+
+The result has the shape and row order of `q`. Additional keyword arguments
+go to [`flash_attention`](OPS.md#flash_attention). A document can cross any
+number of peer boundaries. For example, two workers with six rows each and
+document lengths 7 and 5 both pass offsets `[0, 7, 12]`. Apply rotary positions
+on local rows using their original document coordinates. The second worker's
+positions in this example are `[6, 0, 1, 2, 3, 4]`. All peers must execute the
+same collective sequence, including peers with zero supervised rows.
+
+A row can also hold a projected visual feature. Use the decoder offsets
+after visual expansion, including when a grid crosses a shard boundary.
+The caller can run a frozen vision tower on the complete grids on each
+worker and inject the features for its local rows. Keep the tower's
+bidirectional patch offsets separate from the causal decoder offsets.
+
+Q, K and V share a single all-to-all, then the local packed attention provider
+processes the complete row sequence for a subset of heads. The inverse exchange
+returns the result in local row order. The group must divide the query heads.
+Whole KV groups stay together when the group divides the KV head count. If
+the KV head count divides a larger group, only the participating query owners
+receive each KV head and autograd sums the gradients from its copies.
+
+For other sequence mixers, use the same group and keyword arguments
+`size=P, name="context"` with the following functions.
+
+| Function | Local input | Local result |
+| --- | --- | --- |
+| `rows_to_heads` | `[T/P, H, D]` | `[T, H/P, D]` |
+| `heads_to_rows` | `[T, H/P, D]` | `[T/P, H, D]` |
+| `exchange_projections` | Sequence of `[T/P, C_i]` matrices | `[T, sum(C_i/P)]` in projection order |
+
+These exchanges require `P > 1` and evenly divisible axes. For recurrent
+layers, align projection slices with whole heads, then run convolution and
+recurrence on the full document lengths before returning rows. Use
+`head_slice(weight, rank, size=P)` for small per-head parameters. It selects
+the worker's channels and returns a full-shaped parameter gradient.
+
+For attention with local queries, keep the same group and row ownership.
+
+| Function | Result and gradient |
+| --- | --- |
+| `gather_rows(x, size=P, name="context")` | Concatenates equal row shards along axis zero. Its backward sums contributions and returns each row to its original worker. |
+| `preceding_rows(x, rank, count, size=P, name="context")` | Returns the previous `count` physical rows, padded with zeros at the start of the pack. Sends a suffix to the next rank when it fits one shard. Its backward sends gradients in reverse. |
+
+Pass the group-local `rank` as a one-element device tensor. Use document
+positions to reset history within a pack. For a causal window of width
+`W` including self, prepend up to `W - 1` preceding rows to K and V.
+The relative attention kernels infer the prefix from the extra key rows.
+Queries, relative features, sink logits and positions remain local.
+`row_collective_cost` estimates the traffic and staging bytes of a row
+gather or its reduce-scatter adjoint.
+
+`sum_statistics` reduces detached statistics only. Learnable terms must carry
+their own gradient path. The dispatcher operations are registered by
+`mlops.bootstrap`. Fake tracing requires no active communicator.
+`exchange_cost` describes one exchange, including any contiguous input copy
+and peer traffic. Include surrounding pack, unpack and attention storage
+separately when comparing implementations.
+
+### Kimi Delta Attention on local rows
+
+For 128-wide KDA heads, keep projections on their original workers. Call
+`recurrent_convolution(q, k, v, weight, cumulative, rank, size=P, name="context")`
+on three local projection matrices. Supply global cumulative document
+boundaries and the group-local rank on the same device. The result is
+`(projections, local_cu, chunks, edges)`. The convolution exchanges its
+preceding taps and masks history outside the document. Reshape the three
+projections to local `[rows, heads, 128]` tensors and apply the model's
+Q/K normalization. Then call
+`context_kda(q, k, v, g, beta, local_cu, chunks, edges, size=P, name="context")`.
+Use FP32 log decay `g` and one `beta` per row and head. Output rows stay local.
+
+Each rank summarizes the last local document as an affine state transition.
+The group gathers those transitions, and each worker composes only the ones
+that reach its first document. Backward reverses the operation. The device
+metadata permits repeated boundaries and different document layouts between
+graph replays. Keep the returned local metadata together for each invocation.
+
+The transition per rank is a pair of FP32 matrices per head. With `H` heads
+of width `D`, each pass gathers `8 * P * H * D * D` bytes per worker
+including the local contribution. Forward saves one incoming state of
+`4 * H * D * D` bytes per worker. Both sizes are independent of the number
+of documents. The usual KDA chunk scratch and retained activations still
+scale with local tokens and reserved chunk capacity.
+
+`context_kda` uses the FLA-based forward path to accept an incoming
+recurrent state. On Hopper, both cuLA selections use cuLA's WY backward
+kernel in this path. A standalone `kimi_delta_attention` call can instead
+use cuLA's native forward. To compare against a standalone call with the
+same forward algorithm, select `cula.kimi_delta_attention.sm90` for both
+calls on supported Hopper installations. State composition and gradient
+reductions can still differ in floating-point order.
 
 ## Routing and expert activation
 
@@ -171,9 +293,14 @@ FLA.
 ## Pooled indexing
 
 `pooled_topk(q, key, gates, head_weights, position_bias,
-boundaries, *, top_k=2048)` returns fixed-size INT32 `[T,top_k+pool_size-1]`
+boundaries, *, top_k=2048, context="")` returns fixed-size INT32 `[T,top_k+pool_size-1]`
 selected indices, padded with -1.
 
+- With a named `context` group, pass local Q and head weights plus global
+  keys, gates and CUDA boundaries. Output rows follow local Q. Indices
+  address the complete KV bank. Supply these causal, document-filtered
+  indices to `sparse_latent_attention` with local queries and global KV.
+  Use the corresponding row counts for optional query and key RoPE tails.
 - Payloads are CUDA tensors. `boundaries` is a one-dimensional INT32/INT64
   prefix sum, starting at zero and ending at T. It can be on CPU or the payload
   CUDA device. CPU boundaries are checked eagerly and must be strictly increasing.
@@ -198,7 +325,7 @@ selected indices, padded with -1.
 
 ## Compressed blocks and grouped-query attention
 
-`mlops.select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False)`
+`mlops.select_compressed_blocks(q, pooled, ends, positions, block_size, budget, *, physical_blocks=False, context="")`
 accepts index queries `[B,T,Hindex,Dindex]`, pooled keys `[B,P,Dindex]`,
 inclusive physical block ends `[B,P]` and document-relative token positions
 `[B,T]`. Positions restart at zero for each packed document. A negative end
@@ -217,12 +344,20 @@ in descending score order, breaking ties by pool column and padding missing
 winners with `-1`. The final entry gives the start of the current causal tail.
 The result shape is `[B,T,min(P, budget // block_size) + 1]`.
 
-Pass those starts to `mlops.selected_block_attention(q, k, v, starts, block_size)`.
+Pass those starts to `mlops.selected_block_attention(q, k, v, starts, block_size, context="")`.
+For sharded queries, supply the same named `context` group to both calls.
+Pass local queries and positions, complete pools and global K/V. The
+selector and attention kernels derive the absolute query offset from the
+bound group rank. Their outputs have one row per local query.
 The attention projections are independent of the index projections. Queries have
-shape `[B,T,Hq,D]`, keys and values have shape `[B,T,Hkv,D]`, and `Hq` must
+shape `[B,T,Hq,D]`, keys and values have shape `[B,S,Hkv,D]`, and `Hq` must
 be divisible by `Hkv`. The operation applies causal attention over the selected
 tokens and returns the query shape and dtype. Autograd supplies gradients for
-queries, keys and values. The selector returns integer indices. [CUDA kernels and workspace](KERNELS.md#compressed-block-selection-and-grouped-query-attention)
+queries, keys and values. With context parallelism, `S` is the full sequence
+length and `T` is the local query count. Otherwise `S = T`. The selector
+returns integer indices. On long SM90 inputs, backward can reorder selected
+keys within each query for locality. This preserves the forward results and
+can change gradient rounding. See [CUDA kernels and workspace](KERNELS.md#compressed-block-selection-and-grouped-query-attention).
 
 ## Sparse attention and MLA
 

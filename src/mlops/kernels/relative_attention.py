@@ -32,9 +32,10 @@ def _scores(
     D: tl.constexpr,
     T: tl.constexpr,
     W: tl.constexpr,
+    PREFIX: tl.constexpr,
 ):
     dtype: tl.constexpr = q.dtype
-    age = qi[:, None] - ki[None, :]
+    age = qi[:, None] + PREFIX - ki[None, :]
     bias = tl.load(
         profile + qi[:, None].to(tl.int64) * sp[2] + age * sp[3],
         (qi[:, None] < T) & (age >= 0) & (age < R),
@@ -43,7 +44,7 @@ def _scores(
     rounded = tl.dot(q, tl.trans(k)).to(dtype)
     scaled = (rounded.to(tl.float32) * (D**-0.5)).to(dtype)
     score = (scaled.to(tl.float32) + bias.to(tl.float32)).to(dtype).to(tl.float32)
-    allowed = (age >= 0) & (age <= position[:, None]) & (ki[None, :] < T)
+    allowed = (age >= 0) & (age <= position[:, None]) & (ki[None, :] < T + PREFIX)
     if W:
         allowed &= age < W
     return tl.where(allowed, score, -float("inf"))
@@ -83,6 +84,7 @@ def _relative_row_stats(
     D: tl.constexpr,
     R: tl.constexpr,
     W: tl.constexpr,
+    PREFIX: tl.constexpr,
     BACKWARD: tl.constexpr,
     BQ: tl.constexpr,
     BK: tl.constexpr,
@@ -103,26 +105,26 @@ def _relative_row_stats(
     if BACKWARD:
         grad = _matrix(_base(Grad, batch, head, sg), qi, d, sg, T)
         value = _base(V, batch, kh, sv)
-    start = _visible_start(qi, pos, BK, W)
+    start = _visible_start(qi + PREFIX, pos, BK, W)
     if BACKWARD:
         # A prefix maximum over key tiles gives the last possible query for
         # each K/V gradient, including when several documents share a tile.
         tl.atomic_max(
-            KeyEnds + batch * tl.cdiv(T, BK) + start // BK,
+            KeyEnds + batch * tl.cdiv(T + PREFIX, BK) + start // BK,
             tl.minimum(T, (tile + 1) * BQ),
             mask=head == 0,
             sem="relaxed",
         )
-    for left in range(start, tl.minimum(T, (tile + 1) * BQ), BK):
+    for left in range(start, tl.minimum(T, (tile + 1) * BQ) + PREFIX, BK):
         ki = left + tl.arange(0, BK)
-        k = _matrix(key, ki, d, sk, T)
-        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W)
+        k = _matrix(key, ki, d, sk, T + PREFIX)
+        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W, PREFIX)
         new_max = tl.maximum(maximum, tl.max(score, 1))
         rescale = tl.exp(maximum - new_max)
         numerators = tl.exp(score - new_max[:, None])
         denominator = denominator * rescale + tl.sum(numerators, 1)
         if BACKWARD:
-            v = _matrix(value, ki, d, sv, T)
+            v = _matrix(value, ki, d, sv, T + PREFIX)
             dp = tl.dot(grad, tl.trans(v)).to(q.dtype).to(tl.float32)
             weighted_grad = weighted_grad * rescale + tl.sum(numerators * dp, 1)
         maximum = new_max
@@ -160,6 +162,7 @@ def _relative_rows(
     D: tl.constexpr,
     R: tl.constexpr,
     W: tl.constexpr,
+    PREFIX: tl.constexpr,
     BACKWARD: tl.constexpr,
     TOKEN_MAJOR_PROFILE: tl.constexpr,
     BQ: tl.constexpr,
@@ -188,21 +191,21 @@ def _relative_rows(
         tl.store(DS + row, -delta * tl.exp(sink - maximum) * inv, qi < T)
         grad = _matrix(_base(Grad, batch, head, sg), qi, d, sg, T)
     result = tl.full((BQ, D), 0, tl.float32)
-    start = _visible_start(qi, pos, BK, W)
-    for left in range(start, tl.minimum(T, (tile + 1) * BQ), BK):
+    start = _visible_start(qi + PREFIX, pos, BK, W)
+    for left in range(start, tl.minimum(T, (tile + 1) * BQ) + PREFIX, BK):
         ki = left + tl.arange(0, BK)
-        k = _matrix(key, ki, d, sk, T)
-        v = _matrix(value, ki, d, sv, T)
-        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W)
+        k = _matrix(key, ki, d, sk, T + PREFIX)
+        v = _matrix(value, ki, d, sv, T + PREFIX)
+        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W, PREFIX)
         p = tl.exp(score - maximum[:, None]) * inv[:, None]
         if BACKWARD:
             dp = tl.dot(grad, tl.trans(v)).to(q.dtype).to(tl.float32)
             ds = (p * (dp - delta[:, None])).to(q.dtype)
-            age = qi[:, None] - ki[None, :]
+            age = qi[:, None] + PREFIX - ki[None, :]
             tl.store(
                 DP + profile_row[:, None] * R + age,
                 ds,
-                (qi[:, None] < T) & (ki[None, :] < T) & (age >= 0) & (age < R),
+                (qi[:, None] < T) & (ki[None, :] < T + PREFIX) & (age >= 0) & (age < R),
             )
             dot_grad = (ds.to(tl.float32) * (D**-0.5)).to(q.dtype)
             result += tl.dot(dot_grad, k)
@@ -236,6 +239,7 @@ def _relative_kv_grad(
     D: tl.constexpr,
     R: tl.constexpr,
     W: tl.constexpr,
+    PREFIX: tl.constexpr,
     BQ: tl.constexpr,
     BK: tl.constexpr,
 ):
@@ -243,24 +247,24 @@ def _relative_kv_grad(
     ki = tile * BK + tl.arange(0, BK)
     d = tl.arange(0, D)
     kh = head // (H // G)
-    k = _matrix(_base(K, batch, kh, sk), ki, d, sk, T)
-    v = _matrix(_base(V, batch, kh, sv), ki, d, sv, T)
+    k = _matrix(_base(K, batch, kh, sk), ki, d, sk, T + PREFIX)
+    v = _matrix(_base(V, batch, kh, sv), ki, d, sv, T + PREFIX)
     query, profile, grad_base = (
         _base(Q, batch, head, sq),
         _base(P, batch, head, sp),
         _base(Grad, batch, head, sg),
     )
     dk, dv = tl.full((BK, D), 0, tl.float32), tl.full((BK, D), 0, tl.float32)
-    start = tile * BK // BQ * BQ
-    end = tl.load(KeyEnds + batch * tl.cdiv(T, BK) + tile)
+    start = tl.maximum(0, tile * BK - PREFIX) // BQ * BQ
+    end = tl.load(KeyEnds + batch * tl.cdiv(T + PREFIX, BK) + tile)
     if W:
-        end = tl.minimum(end, (tile + 1) * BK + W - 1)
+        end = tl.minimum(end, (tile + 1) * BK + W - 1 - PREFIX)
     for first in range(start, end, BQ):
         qi = first + tl.arange(0, BQ)
         q = _matrix(query, qi, d, sq, T)
         grad = _matrix(grad_base, qi, d, sg, T)
         pos = tl.load(Pos + batch * sx[0] + qi * sx[1], qi < T, other=0)
-        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W)
+        score = _scores(q, k, profile, qi, ki, pos, sp, R, D, T, W, PREFIX)
         row = (batch * H + head).to(tl.int64) * T + qi
         maximum = tl.load(Stats + row * 3, qi < T, other=0)
         inv = tl.load(Stats + row * 3 + 1, qi < T, other=0)
@@ -271,10 +275,10 @@ def _relative_kv_grad(
         dot_grad = (ds.to(tl.float32) * (D**-0.5)).to(q.dtype)
         dk += tl.dot(tl.trans(dot_grad), q)
         dv += tl.dot(tl.trans(p.to(q.dtype)), grad)
-    row = (batch * H + head).to(tl.int64) * T + ki
+    row = (batch * H + head).to(tl.int64) * (T + PREFIX) + ki
     address = row[:, None] * D + d[None, :]
-    tl.store(DK + address, dk, ki[:, None] < T)
-    tl.store(DV + address, dv, ki[:, None] < T)
+    tl.store(DK + address, dk, ki[:, None] < T + PREFIX)
+    tl.store(DV + address, dv, ki[:, None] < T + PREFIX)
 
 
 def attention(
@@ -297,7 +301,8 @@ def attention(
     )
     row_kblock = 32 if tuned and not backward else kblock
     gradient_warps = 8 if tuned and backward else 4
-    geometry = (heads, groups, tokens, width, extent, window)
+    keys = k.shape[2]
+    geometry = (heads, groups, tokens, width, extent, window, keys - tokens)
     strides = tuple(x.stride() for x in (q, k, v, profile, sink, positions, source))
     grid = (triton.cdiv(tokens, qblock), heads, batch)
     stats = q.new_empty(
@@ -314,7 +319,7 @@ def attention(
     ds = sink.new_empty(sink.shape) if backward else result
     key_ends = (
         torch.zeros(
-            (batch, triton.cdiv(tokens, kblock)), device=q.device, dtype=torch.int32
+            (batch, triton.cdiv(keys, kblock)), device=q.device, dtype=torch.int32
         )
         if backward
         else None
@@ -339,8 +344,9 @@ def attention(
     if not backward:
         return result
     key_ends = key_ends.cummax(dim=1).values
-    dk, dv = torch.empty_like(result), torch.empty_like(result)
-    kv_grid = (triton.cdiv(tokens, kblock), heads, batch)
+    dk = result.new_empty((batch, heads, keys, width))
+    dv = torch.empty_like(dk)
+    kv_grid = (triton.cdiv(keys, kblock), heads, batch)
     _relative_kv_grad[kv_grid](
         q,
         k,

@@ -17,14 +17,29 @@ def _select(
     position_bias: torch.Tensor,
     boundaries: torch.Tensor,
     top_k: int,
+    context: str = "",
 ) -> torch.Tensor:
+    if context:
+        from ...kernels.pooled_indexer_runtime import pooled_topk
+        from .context_parallel import query_start
+
+        return pooled_topk(
+            q,
+            key,
+            gates,
+            head_weights,
+            position_bias,
+            boundaries,
+            top_k,
+            origin=query_start(context, q.shape[0], key.shape[0]),
+        )
     return kernels.pooled_topk(
         q, key, gates, head_weights, position_bias, boundaries, top_k
     )
 
 
 @_select.register_fake
-def _fake(q, key, gates, head_weights, position_bias, boundaries, top_k):
+def _fake(q, key, gates, head_weights, position_bias, boundaries, top_k, context=""):
     return torch.empty(
         (q.shape[0], top_k + position_bias.shape[0] - 1),
         device=q.device,
@@ -57,12 +72,18 @@ def _supports(
     return SupportResult.yes()
 
 
-def apply(q, key, gates, head_weights, position_bias, boundaries, *, top_k=2048):
-    return _select(q, key, gates, head_weights, position_bias, boundaries, top_k)
+def apply(
+    q, key, gates, head_weights, position_bias, boundaries, *, top_k=2048, context=""
+):
+    return _select(
+        q, key, gates, head_weights, position_bias, boundaries, top_k, context
+    )
 
 
 @flop_formula(_select)
-def _flops(q, key, gates, head_weights, position_bias, boundaries, top_k, **_kwargs):
+def _flops(
+    q, key, gates, head_weights, position_bias, boundaries, top_k, context="", **_kwargs
+):
     return costs.pooled_topk(
         q, key, gates, head_weights, position_bias, boundaries, top_k=top_k
     ).logical_flops

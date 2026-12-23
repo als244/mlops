@@ -258,6 +258,28 @@ BACKWARD_OPERATORS = {
 }
 
 AUXILIARY_OPERATORS = {
+    # Real process groups and their adjoints are checked in test_context_parallel.
+    "kimi_delta_attention_context_fwd": importlib.import_module(
+        "mlops.providers.fla.context_kda"
+    ).forward,
+    "kimi_delta_attention_context_bwd": importlib.import_module(
+        "mlops.providers.fla.context_kda"
+    ).backward,
+    "context_exchange": importlib.import_module(
+        "mlops.providers.builtin.context_parallel"
+    ).exchange,
+    "context_shift": importlib.import_module(
+        "mlops.providers.builtin.context_parallel"
+    ).shift,
+    "context_gather": importlib.import_module(
+        "mlops.providers.builtin.context_parallel"
+    ).gather,
+    "context_reduce_scatter": importlib.import_module(
+        "mlops.providers.builtin.context_parallel"
+    ).reduce_rows,
+    "context_sum": importlib.import_module(
+        "mlops.providers.builtin.context_parallel"
+    ).sum_detached,
     "partial_rope_builtin_triton_fwd_into": partial_rope._forward_into,
     "partial_rope_builtin_triton_bwd_into": partial_rope._backward_into,
     "qwen4_stream_mix_into": qwen4_streams._mix_into,
@@ -1309,3 +1331,30 @@ def test_custom_op_registration_contract(_name, operator, make_args):
         utilities.remove("test_schema")
     results = torch.library.opcheck(operator, make_args(), test_utils=tuple(utilities))
     assert set(results.values()) == {"SUCCESS"}
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("op", [rope._table_backward_op, rope._analytic_backward_op])
+def test_rope_backward_head_major_cotangent(op):
+    # A head exchange can supply a dense, non-row-major cotangent. Inductor
+    # guards the exact output strides it observes during fake tracing.
+    value, *args = _rope_args()
+    grad = value.detach().transpose(0, 1).contiguous().transpose(0, 1)
+    assert not grad.is_contiguous()
+    actual = op(grad, *args)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, op(grad.contiguous(), *args), atol=0, rtol=0)
+    positions, _, cos, sin = args
+    source = value.detach().float().requires_grad_()
+    lo, hi = source.chunk(2, dim=-1)
+    rotated = (
+        source * cos[positions, None] + torch.cat((-hi, lo), -1) * sin[positions, None]
+    )
+    (reference,) = torch.autograd.grad(rotated, source, grad)
+    torch.testing.assert_close(actual, reference.to(grad.dtype))
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        fake = op(grad, *args)
+    assert fake.stride() == actual.stride()
