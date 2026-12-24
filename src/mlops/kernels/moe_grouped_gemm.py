@@ -17,6 +17,11 @@ except ImportError:  # pragma: no cover
     tl = None
 
 
+def _shared_memory_budget(device):
+    # Reserve space for compiler scratch alongside the pipeline operands.
+    return torch.cuda.get_device_properties(device).shared_memory_per_block_optin - 8192
+
+
 def _tiles(rows, columns, reduction, dtype, device):
     """Bound tiles by matrix dimensions and the device's shared-memory limit.
 
@@ -28,12 +33,8 @@ def _tiles(rows, columns, reduction, dtype, device):
     bn = min(256, max(16, triton.next_power_of_2(max(1, columns))))
     bk = min(64, max(16, triton.next_power_of_2(max(1, reduction))))
     element_size = torch.finfo(dtype).bits // 8
-    budget = (
-        torch.cuda.get_device_properties(device).shared_memory_per_block_optin - 8192
-    )
+    budget = _shared_memory_budget(device)
     stages = 3
-    # Reserve space for pipeline operands and compiler scratch. Two stages
-    # suffice when three would exceed the per-block resource budget.
     if stages * (bm + bn) * bk * element_size > budget:
         stages = 2
     while stages * (bm + bn) * bk * element_size > budget:
@@ -45,6 +46,20 @@ def _tiles(rows, columns, reduction, dtype, device):
             bk //= 2
     warps = 4 if bm * bn <= 8192 else 8
     return bm, bn, bk, warps, stages
+
+
+def _mm_config(rows, columns, reduction, dtype, device):
+    """Select tiles and row grouping for the forward and input gradient only."""
+    # Grouping pays off when both axes have multiple tiles to reuse. Keep
+    # short expert segments and narrow LoRA projections on the ordinary grid.
+    bm, bn, bk, warps, stages = 128, 128, 32, 4, 4
+    if (
+        dtype in (torch.bfloat16, torch.float16)
+        and min(rows, columns, reduction) >= 256
+        and stages * (bm + bn) * bk * 2 <= _shared_memory_budget(device)
+    ):
+        return (bm, bn, bk, warps, stages), 8
+    return _tiles(rows, columns, reduction, dtype, device), 1
 
 
 if triton is not None:
@@ -70,6 +85,7 @@ if triton is not None:
         BN: tl.constexpr,
         BK: tl.constexpr,
         FP32_PRECISION: tl.constexpr,
+        GROUP_M: tl.constexpr = 1,
         order=None,
         TOP_K: tl.constexpr = 1,
         ORDER_STRIDE: tl.constexpr = 1,
@@ -87,8 +103,13 @@ if triton is not None:
             c_ptr += branch * OUTPUT_BRANCH
             if base is not None:
                 base += branch * OUTPUT_BRANCH
-        program_m = tl.program_id(0)
-        program_n = tl.program_id(1)
+        if GROUP_M > 1:
+            # Sweep all columns of one row group before moving to the next.
+            program_m = tl.program_id(1) * GROUP_M + tl.program_id(0) % GROUP_M
+            program_n = tl.program_id(0) // GROUP_M
+        else:
+            program_m = tl.program_id(0)
+            program_n = tl.program_id(1)
         total_tiles = tl.load(tile_prefix_ptr + experts)
         if program_m >= total_tiles:
             return
@@ -237,12 +258,22 @@ def _native_torch(x, weight, offsets, dgrad=False):
     return output
 
 
-def grouped_mm_out(x, rhs, offsets, output, prefix, tiles, *, order=None, top_k=1):
+def grouped_mm_out(
+    x, rhs, offsets, output, prefix, tiles, *, order=None, top_k=1, group_m=1
+):
     """Launch the grouped product with [expert, K, N] strides into an output view."""
     bm, bn, bk, warps, stages = tiles
     experts, in_dim, out_dim = rhs.shape
-    grid_0 = triton.cdiv(output.shape[0], bm) + experts
-    _grouped_mm_kernel[(grid_0, triton.cdiv(out_dim, bn))](
+    row_tiles = triton.cdiv(output.shape[0], bm) + experts
+    column_tiles = triton.cdiv(out_dim, bn)
+    # CUDA limits grid.y to 65535. Keep large row grids on the x axis.
+    if group_m > 1 and triton.cdiv(row_tiles, group_m) <= 65535:
+        # Round up the final group. The prefix check skips all padded rows.
+        grid = (group_m * column_tiles, triton.cdiv(row_tiles, group_m))
+    else:
+        group_m = 1
+        grid = (row_tiles, column_tiles)
+    _grouped_mm_kernel[grid](
         x,
         rhs,
         output,
@@ -262,6 +293,7 @@ def grouped_mm_out(x, rhs, offsets, output, prefix, tiles, *, order=None, top_k=
         BM=bm,
         BN=bn,
         BK=bk,
+        GROUP_M=group_m,
         num_warps=warps,
         num_stages=stages,
         FP32_PRECISION=(
@@ -274,9 +306,21 @@ def _grouped_mm(x, rhs, offsets, *, order=None, top_k=1):
     rows = x.shape[0] if order is None else order.numel()
     experts, reduction, width = rhs.shape
     output = x.new_empty((rows, width))
-    tiles = _tiles(max(1, rows // experts), width, reduction, x.dtype, x.device)
+    tiles, group_m = _mm_config(
+        max(1, rows // experts), width, reduction, x.dtype, x.device
+    )
     prefix = _tile_prefix(offsets, tiles[0])
-    grouped_mm_out(x, rhs, offsets, output, prefix, tiles, order=order, top_k=top_k)
+    grouped_mm_out(
+        x,
+        rhs,
+        offsets,
+        output,
+        prefix,
+        tiles,
+        order=order,
+        top_k=top_k,
+        group_m=group_m,
+    )
     return output
 
 
