@@ -40,10 +40,9 @@ class _Runtime(ChunkResources):
 
     def __init__(self, config, group, device, buffer):
         super().__init__(config, group, device, buffer)
-        # One chunk uses the caller's existing MoonEP stream for preparation
-        # and transfers. Only a pipeline needs an additional lane to overlap
-        # the next preparation with a transfer. Compute stays on the caller
-        # stream in both cases, preserving shared-expert/reduction overlap.
+        # Only a pipeline needs a third stream to overlap the next chunk's
+        # preparation with the current transfer. Streams assigns the lanes
+        # for each invocation, including when overlap is disabled.
         self.transfer_stream = (
             torch.cuda.Stream(device=device, priority=-1)
             if config.overlap and config.num_chunks > 1
@@ -387,31 +386,30 @@ class _Runtime(ChunkResources):
                         accumulate_home=i > 0,
                         offsets=offsets[i],
                     )
-                    down_gradient_ready = streams.main.record_event()
                 aprime = None
-                streams.comm.wait_event(down_gradient_ready)
-                with streams.range(f"bwd.{i}.down_reduce", communication=True):
-                    self.rank_sync(chunk.buffer._require_ctx())
-                    self.banks[1].reduce(chunk.plan, chunk.buffer._require_ctx())
-                with streams.range(f"bwd.{i}.up_weight_gradient"):
-                    self.math.weight_gradient(
-                        chunk.saved_x,
-                        dpreact,
-                        chunk.cu,
-                        self.banks[0],
-                        accumulate_home=i > 0,
-                        offsets=offsets[i],
-                    )
-                with streams.range(f"bwd.{i}.input_gradient"):
-                    dxp = self.math.input_gradient(
-                        dpreact,
-                        self.banks[0].weight_state.compute_weights,
-                        chunk.cu,
-                        self._destination(chunk),
-                    )
-                    expert_done = streams.main.record_event()
+                try:
+                    with streams.down_reduce(f"bwd.{i}.down_reduce"):
+                        self.rank_sync(chunk.buffer._require_ctx())
+                        self.banks[1].reduce(chunk.plan, chunk.buffer._require_ctx())
+                    with streams.range(f"bwd.{i}.up_weight_gradient"):
+                        self.math.weight_gradient(
+                            chunk.saved_x,
+                            dpreact,
+                            chunk.cu,
+                            self.banks[0],
+                            accumulate_home=i > 0,
+                            offsets=offsets[i],
+                        )
+                    with streams.range(f"bwd.{i}.input_gradient"):
+                        dxp = self.math.input_gradient(
+                            dpreact,
+                            self.banks[0].weight_state.compute_weights,
+                            chunk.cu,
+                            self._destination(chunk),
+                        )
+                finally:
+                    streams.join_gradients()
                 dpreact = None
-                streams.comm.wait_event(expert_done)
                 with streams.range(f"bwd.{i}.reduce_accumulate", communication=True):
                     self.rank_sync(chunk.buffer._require_ctx())
                     self.banks[0].reduce(chunk.plan, chunk.buffer._require_ctx())

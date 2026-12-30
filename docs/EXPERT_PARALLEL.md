@@ -91,6 +91,13 @@ The local grid size still follows MoonEP's default or `MOONEP_NUM_SMS_DEDUP`.
 The cross-rank dispatch and combine kernels retain cooperative launches,
 their barriers and the separate `num_comm_sms` setting.
 
+With `overlap=True` (the default), Quack overlaps the down-projection gradient
+reduction with the remaining expert GEMMs. For one chunk without a shared
+expert, dispatch, expert computation and combine run in order on the caller's
+stream. PyTorch can then reuse activation buffers as soon as that stream
+reaches their last use. Multiple chunks and shared experts still use separate
+streams for independent work.
+
 ## Basic use
 
 Initialize one process per GPU and an NCCL group before creating buffers. Load
